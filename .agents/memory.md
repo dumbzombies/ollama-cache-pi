@@ -98,3 +98,42 @@
   ~/.omp/plugins/node_modules/<plugin>` per plugin, and
   `omp models` provider headings — a duplicate id shows up as one heading
   replaced, not two headings.
+
+## 2026-11-27 (5) — CRITICAL: never override `ollama-cloud` (fixed in 8f50e65)
+
+- **Symptom the user reported:** `/model` showed only 2 models under "Ollama
+  Cloud" where it previously showed many, and `/ollama-usage` said no key was
+  set despite a valid `/login` credential (two `ollama-cloud` rows in
+  `agent.db` `auth_credentials`).
+- **Cause:** omp ships **two** built-in providers — `ollama` (local,
+  `127.0.0.1:11434`, keyless) and `ollama-cloud` (hosted; catalog fetched from
+  `https://ollama.com/api/tags`, credential from `/login`). The plugin used to
+  `registerProvider("ollama-cloud", …)` with a local `baseUrl` and our own
+  `fetchDynamicModels`, which **replaced the cloud catalog** with the local
+  model list, and it passed `apiKey: "no-auth"` — a value that then shadowed the
+  real login key for every consumer of that provider id.
+- **Measured proof:** mirror file present → `ollama-cloud (2)`; mirror removed →
+  `ollama-cloud (57)`; local ollama reachable with no mirror → `(2)`. Three
+  states, same conclusion: our registration owns that id's rows.
+- **Fix:** register under `"ollama"` instead. Both ids are built-in, so this is
+  still "no new provider", and `ollama-cloud` keeps its cloud catalog and its
+  `/login` credential. `resolveCloudKey()` was deleted; the account path reads
+  the credential itself (`ctx.modelRegistry.getApiKeyForProvider("ollama-cloud")`
+  filtered through `usableKey`).
+- **Runtime registration still demands a key** whenever `models` are defined
+  (`Provider ollama: "apiKey" or "oauth" is required when defining models`), so
+  registration passes the constant `LOCAL_PLACEHOLDER_KEY = "local"`. It is safe
+  because it is scoped to the *local* provider, and `usableKey` guarantees it is
+  never treated as a credential elsewhere.
+- **Result:** `ollama-cloud (57)` with the hosted rows, `ollama (2)` with the
+  local ones, and `/ollama-usage` renders the real account block
+  (`plan $40.57 left · 67.6% of $60 · resets 2026-12-22`, `24h 1758 req · 98%
+  cached`).
+- **Empty catalog registers nothing:** `registerModels` returns early when the
+  probe and the mirror are both empty (signature `""` matches the initial
+  `registered`). The host's own `ollama` rows stand in that case, which is the
+  desired behaviour — do not "fix" it into registering an empty model list.
+- **Lesson for any future provider work here:** verify which provider id owns
+  which catalog before overriding one. `grep -o 'id:"ollama[^}]*' dist/cli.js`
+  in `@oh-my-pi/pi-coding-agent` shows both built-ins; overriding a hosted id
+  with a local baseUrl silently deletes the user's hosted model list.

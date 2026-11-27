@@ -6,7 +6,7 @@ rate by keeping outgoing prompt bytes stable, registers the local ollama models
 under omp's built-in `ollama-cloud` provider with human names, and reports usage
 via `/ollama-usage`. Installed and working on this device.
 
-## Progress — complete (v0.6.0, HEAD `8ee2cf6`)
+## Progress — complete (v0.6.0, HEAD `8f50e65`)
 
 Layout mirrors the mistral-vibe trio: `extensions/ollama-cache.ts` (single file,
 self-contained), `test/plugin.test.ts`, `LICENSE`, `README.md`, `package.json`
@@ -25,7 +25,9 @@ Behaviour as implemented:
   `prefix changed without an append (<kind>) at byte N` and counts it in
   `stats.drift`. Diagnostic only.
 - `/api/tags` + `/api/show` probed 5-min-cached, 6 at a time; rows registered
-  under `ollama-cloud` with `fetchDynamicModels`, mirrored to
+  under the built-in **`ollama`** provider (never `ollama-cloud`, which is the
+  hosted service and owns the cloud catalog + `/login` key) with
+  `fetchDynamicModels` and the constant `apiKey: "local"`, mirrored to
   `${XDG_CACHE_HOME:-~/.cache}/omp-ollama-cache/models.json`.
 - `/ollama-usage`: server/loaded models, request/turn counters, cache-hit rate,
   latency, session id, and the ollama.com account block from `/api/balance` +
@@ -40,8 +42,12 @@ Behaviour as implemented:
   `driftResets` set each live instance joins), `probeSignalsForTests()`.
 
 ## Verification
-- `bun test` → 25 pass / 0 fail (pure helpers, 4 factory/hook tests driving the
-  real default export through a FakePi, and the placeholder-key contract).
+- `bun test` → 26 pass / 0 fail (pure helpers, 5 factory/hook tests driving the
+  real default export through a FakePi, the placeholder-key contract, and the
+  provider-registration target).
+- Real provider state: `omp models` → `ollama-cloud (57)` (hosted catalog intact)
+  and `ollama (2)` (local, named); `/ollama-usage` renders the live account block
+  from the `/login` key.
 - `node node_modules/typescript/bin/tsc --noEmit` → exit 0 (run unpiped).
 - Installed: `omp plugin list` → `omp-ollama-cache@0.6.0`; symlink
   `~/.omp/plugins/node_modules/omp-ollama-cache` → this repo; lockfile
