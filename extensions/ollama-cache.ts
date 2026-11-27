@@ -1062,8 +1062,9 @@ export default async function ollamaCacheExtension(pi: ExtensionAPI): Promise<vo
 			// with the /login credential. Overriding that id replaced 57 cloud rows
 			// with the handful of local ones and shadowed the account key with the
 			// registration placeholder — measured, see .agents/memory.md.
-			// `ollama` has `validatesCredentials: false`, so no apiKey is needed and
-			// no credential is ever offered to a local server that ignores it.
+			// It is keyless in spirit (the host row declares
+			// `validatesCredentials: false`), but runtime registration still demands
+			// a non-empty key whenever models are defined — hence the constant below.
 			pi.registerProvider("ollama", {
 				baseUrl: `${ollamaBaseUrl()}/v1`,
 				api: wireApi() as never,
