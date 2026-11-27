@@ -84,10 +84,27 @@ export function wireCompat(wire: string): Record<string, unknown> {
 	return { supportsStore: false };
 }
 
+/**
+ * Values that mean "no credential" rather than a real one.
+ *
+ * `no-auth` is the placeholder this plugin registers under `ollama-cloud` so the
+ * host's validation passes for a keyless local server; the registry then hands
+ * that same value back from `getApiKeyForProvider`, which would be sent to
+ * ollama.com as an account key and come back 401 instead of "no key set".
+ */
+const PLACEHOLDER_KEYS = new Set(["no-auth", "local", "missing", "none", "null", "undefined"]);
+
+/** A credential worth using, or undefined for an empty/placeholder value. */
+export function usableKey(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	if (trimmed.length === 0 || PLACEHOLDER_KEYS.has(trimmed.toLowerCase())) return undefined;
+	return trimmed;
+}
+
 /** Cloud credential override for scripted use; /login is the primary source. */
 function envKey(): string | undefined {
-	const value = process.env.OLLAMA_CLOUD_KEY?.trim();
-	return value && value.length > 0 ? value : undefined;
+	return usableKey(process.env.OLLAMA_CLOUD_KEY);
 }
 
 /** Account API host; `OLLAMA_CLOUD_URL` points it at a mirror or a test double. */
@@ -746,7 +763,9 @@ export function resetCloudCacheForTests(): void {
 }
 
 export async function cloudInfo(key: string | undefined): Promise<CloudInfo> {
-	if (!key) return {};
+	// A placeholder is not a credential: asking ollama.com with one only earns a
+	// 401 that reads like a rejected key.
+	if (!usableKey(key)) return {};
 	if (cloudCache && Date.now() - cloudCache.at < 60_000) return cloudCache.info;
 	// Bounded retry with Retry-After (mirrors vibe's RETRY_STATUS/MAX_ATTEMPTS).
 	// Returns the last HTTP status on a tagged failure so the error line can
@@ -1305,7 +1324,7 @@ export default async function ollamaCacheExtension(pi: ExtensionAPI): Promise<vo
 			let key = envKey();
 			if (!key) {
 				try {
-					key = await ctx?.modelRegistry?.getApiKeyForProvider?.("ollama-cloud");
+					key = usableKey(await ctx?.modelRegistry?.getApiKeyForProvider?.("ollama-cloud"));
 				} catch (error) {
 					// No stored credential, or it could not be refreshed.
 					debug(`command key lookup failed: ${String(error)}`);

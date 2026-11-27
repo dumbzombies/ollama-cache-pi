@@ -1,5 +1,5 @@
 /// <reference types="bun-types/test-globals" />
-import ollamaCacheExtension, { cloudInfo, displayName, firstDiffOffset, formatUsage, readCloudInfo, probeSignalsForTests, resetCloudCacheForTests, resetDriftForTests, sanitizeText, toProviderModel, wireCompat } from "../extensions/ollama-cache.js";
+import ollamaCacheExtension, { cloudInfo, displayName, firstDiffOffset, formatUsage, readCloudInfo, probeSignalsForTests, resetCloudCacheForTests, resetDriftForTests, sanitizeText, usableKey, toProviderModel, wireCompat } from "../extensions/ollama-cache.js";
 
 describe("displayName", () => {
 	test("vibe-style human names", () => {
@@ -509,3 +509,37 @@ describe("extension factory", () => {
 });
 
 //#endregion
+
+describe("usableKey", () => {
+	test("rejects the registration placeholder and empty values", () => {
+		// The plugin registers under ollama-cloud with `no-auth`; the registry then
+		// returns that value, which must never be sent to ollama.com as a key.
+		expect(usableKey("no-auth")).toBeUndefined();
+		expect(usableKey(" local ")).toBeUndefined();
+		expect(usableKey("")).toBeUndefined();
+		expect(usableKey(undefined)).toBeUndefined();
+	});
+
+	test("accepts a real credential, trimmed", () => {
+		expect(usableKey("  sk-abc  ")).toBe("sk-abc");
+	});
+
+	test("cloudInfo does no request for a placeholder key", async () => {
+		resetCloudCacheForTests();
+		let hits = 0;
+		const server = Bun.serve({
+			port: 0,
+			fetch: () => {
+				hits++;
+				return Response.json({});
+			},
+		});
+		process.env.OLLAMA_CLOUD_URL = `http://127.0.0.1:${server.port}`;
+		try {
+			expect(await cloudInfo("no-auth")).toEqual({});
+			expect(hits).toBe(0);
+		} finally {
+			server.stop(true);
+		}
+	});
+});
