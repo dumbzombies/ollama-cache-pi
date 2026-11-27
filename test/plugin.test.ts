@@ -1,4 +1,5 @@
 /// <reference types="bun-types/test-globals" />
+import { mkdirSync, writeFileSync } from "node:fs";
 import ollamaCacheExtension, { cloudInfo, displayName, firstDiffOffset, formatUsage, readCloudInfo, probeSignalsForTests, resetCloudCacheForTests, resetDriftForTests, sanitizeText, usableKey, toProviderModel, wireCompat } from "../extensions/ollama-cache.js";
 
 describe("displayName", () => {
@@ -542,4 +543,39 @@ describe("usableKey", () => {
 			server.stop(true);
 		}
 	});
+});
+
+describe("provider registration", () => {
+  test("registers under the built-in local `ollama`, never `ollama-cloud`", async () => {
+    // An empty catalog registers nothing at all (the host's own `ollama` rows
+    // stand), so seed the mirror the way a previous run would have.
+    const cache = `${STUB_ENV.XDG_CACHE_HOME}/omp-ollama-cache`;
+    mkdirSync(cache, { recursive: true });
+    writeFileSync(
+      `${cache}/models.json`,
+      JSON.stringify({
+        version: 1,
+        at: Date.now(),
+        models: [{ id: "qwen3-coder:30b", name: "Qwen3 Coder 30B (Ollama)", reasoning: false, input: ["text"], contextWindow: 65536, maxTokens: 32768 }],
+      }),
+    );
+    await withEnv(STUB_ENV, async () => {
+      const pi = fakePi();
+      await ollamaCacheExtension(pi as never);
+      const ids = pi.providers.map((provider) => provider.id);
+      // `ollama-cloud` is the hosted service: its catalog comes from
+      // https://ollama.com/api/tags and its credential from /login. Overriding
+      // that id replaced the cloud rows with local ones (2 instead of 57) and
+      // shadowed the account key, so the plugin must never touch it.
+      expect(ids).toContain("ollama");
+      expect(ids).not.toContain("ollama-cloud");
+      const config = pi.providers.find((provider) => provider.id === "ollama")?.config ?? {};
+      // Runtime registration demands a non-empty key, so a constant placeholder is
+      // sent — never the `ollama-cloud` /login credential, which belongs to the
+      // hosted service and must not be offered to localhost.
+      expect(config.apiKey).toBe("local");
+      expect(usableKey(config.apiKey as string)).toBeUndefined();
+      pi.hooks.get("session_shutdown")?.({}, {});
+    });
+  });
 });

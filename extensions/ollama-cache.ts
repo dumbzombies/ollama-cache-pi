@@ -25,7 +25,7 @@
  * the model-name mirror.
  */
 
-import type { ExtensionAPI, ModelRegistry } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -93,6 +93,9 @@ export function wireCompat(wire: string): Record<string, unknown> {
  * ollama.com as an account key and come back 401 instead of "no key set".
  */
 const PLACEHOLDER_KEYS = new Set(["no-auth", "local", "missing", "none", "null", "undefined"]);
+
+/** Key sent to a local ollama, which ignores it; satisfies runtime validation. */
+const LOCAL_PLACEHOLDER_KEY = "local";
 
 /** A credential worth using, or undefined for an empty/placeholder value. */
 export function usableKey(value: unknown): string | undefined {
@@ -1044,47 +1047,32 @@ export default async function ollamaCacheExtension(pi: ExtensionAPI): Promise<vo
 	// with the same names (a static overlay alone loses to that discovery).
 	// The mirror makes a restart named with no probe at all.
 	let registered = "";
-	// Registration under `ollama-cloud` requires a key (runtime validation), but
-	// a local server ignores credentials. Resolve the /login credential once;
-	// fall back to the keyless sentinel so unauthenticated local servers work.
-	let cloudKey: string | undefined;
-	// The ExtensionAPI type does not expose modelRegistry, but the runtime host
-	// object carries it (used by the /ollama-usage command context as
-	// ExtensionContext.modelRegistry, ModelRegistry.getApiKeyForProvider).
-	type RegistryHost = { modelRegistry?: ModelRegistry };
-	const host = pi as unknown as RegistryHost;
-	const resolveCloudKey = async () => {
-		if (cloudKey !== undefined) return cloudKey;
-		try {
-			cloudKey = (await host.modelRegistry?.getApiKeyForProvider("ollama-cloud")) || "no-auth";
-		} catch (error) {
-			// No stored credential, or it could not be refreshed: local ollama
-			// needs no key, so a placeholder satisfies registration validation.
-			debug(`no stored ollama-cloud credential: ${String(error)}`);
-			cloudKey = "no-auth";
-		}
-		return cloudKey;
-	};
+	// The built-in `ollama` provider is keyless (`validatesCredentials: false`),
+	// so registration needs no credential at all: the /login key belongs to
+	// `ollama-cloud` and is read only for the account block, in the command.
 	const registerModels = async (models: OllamaModel[]) => {
 		const signature = models.map(m => `${m.id}|${m.name}|${m.contextWindow}|${m.reasoning}|${m.input.length}`).join("\n");
 		if (signature === registered) return;
 		registered = signature;
 		try {
 			const named = models.map(toProviderModel);
-			// Register under the built-in `ollama-cloud` provider, not a new one:
-			// this replaces its cloud catalog rows with the local ollama server's
-			// models and lets the registry resolve the native /login key itself
-			// (no apiKey here — a stored `ollama-cloud` credential must not be sent
-			// to a local server that needs none; `fetchDynamicModels` receives the
-			// resolved key, which local rows simply ignore).
-			pi.registerProvider("ollama-cloud", {
+			// Register under the BUILT-IN **`ollama`** provider (local, keyless),
+			// never `ollama-cloud`: both exist, and `ollama-cloud` is the hosted
+			// service whose catalog the host fetches from `https://ollama.com/api/tags`
+			// with the /login credential. Overriding that id replaced 57 cloud rows
+			// with the handful of local ones and shadowed the account key with the
+			// registration placeholder — measured, see .agents/memory.md.
+			// `ollama` has `validatesCredentials: false`, so no apiKey is needed and
+			// no credential is ever offered to a local server that ignores it.
+			pi.registerProvider("ollama", {
 				baseUrl: `${ollamaBaseUrl()}/v1`,
 				api: wireApi() as never,
 				compat: wireCompat(wireApi()) as never,
-				// The /login credential when present; "no-auth" placeholder for
-				// unauthenticated local servers (the value is validated as present,
-				// and a local ollama ignores the header entirely).
-				apiKey: await resolveCloudKey(),
+				// Runtime registration requires a non-empty key whenever models are
+				// defined, and a local ollama ignores the header. A constant, never
+				// the `ollama-cloud` /login credential: that key belongs to the
+				// hosted service and must not be offered to localhost.
+				apiKey: LOCAL_PLACEHOLDER_KEY,
 				// `models` make the names visible immediately; `fetchDynamicModels`
 				// is what wins the catalog merge (a runtime discovery replaces the
 				// implicit rows, where a static overlay alone does not).
