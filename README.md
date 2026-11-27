@@ -1,4 +1,4 @@
-# omp-ollama-cache
+# ollama-cache-pi
 
 Ollama prefix-cache maximizer as an [omp](https://github.com/dumbzombies/omp) plugin and a
 [pi](https://pi.dev) package.
@@ -34,11 +34,11 @@ placeholder. Point it elsewhere with `OLLAMA_BASE_URL`.
 Check the install:
 
 ```bash
-omp plugin list    # omp-ollama-cache@0.6.0
+omp plugin list    # ollama-cache-pi@0.6.0
 pi list            # git:github.com/dumbzombies/ollama-cache-pi
 ```
 
-Remove it with `omp plugin uninstall omp-ollama-cache` or
+Remove it with `omp plugin uninstall ollama-cache-pi` or
 `pi remove git:github.com/dumbzombies/ollama-cache-pi`.
 
 ## First run
@@ -75,7 +75,7 @@ the model's capabilities. A reasoning model registers a
 `thinking: { mode: "effort", efforts: ["low", "medium", "high"] }` ladder, so omp's effort
 selector offers real levels. Embedding and rerank tags are skipped.
 
-The catalog is mirrored to `${XDG_CACHE_HOME:-~/.cache}/omp-ollama-cache/models.json`, so a
+The catalog is mirrored to `${XDG_CACHE_HOME:-~/.cache}/ollama-cache-pi/models.json`, so a
 restart is named before the server answers.
 
 Registration never touches `ollama-cloud`: that built-in is the hosted service, whose
@@ -147,7 +147,7 @@ In-process. No server, no child process, no port, no timer that outlives the ses
 | `OLLAMA_CLOUD_KEY` | — | account key override; `/login` is the primary source |
 | `OLLAMA_CLOUD_URL` | `https://ollama.com` | account API host (mirror or test double) |
 | `OLLAMA_CACHE_DEBUG` | — | `1` logs probe/cache/account failures to stderr |
-| `XDG_CACHE_HOME` | `~/.cache` | parent of `omp-ollama-cache/models.json` |
+| `XDG_CACHE_HOME` | `~/.cache` | parent of `ollama-cache-pi/models.json` |
 
 Model rows carry a wire-specific `compat` block: `supportsStore: false` on every wire, plus
 `supportsReasoningEffort: true` and `maxTokensField: "max_tokens"` on the chat-completions
@@ -162,7 +162,7 @@ Wrong server: `OLLAMA_BASE_URL`/`OLLAMA_HOST` is read at load; check `curl $OLLA
 `/ollama-usage` says no account key: run `/login` for Ollama Cloud, or export `OLLAMA_CLOUD_KEY`.
 Local numbers are still correct without it.
 Names missing after a model pull: the probe cache is 5 minutes; delete
-`~/.cache/omp-ollama-cache/models.json` and restart to force a fresh probe.
+`~/.cache/ollama-cache-pi/models.json` and restart to force a fresh probe.
 Cache hit rate low: `prefix drift` above zero means something rewrote the prompt mid-session
 (compaction, a model switch, a rewind). Drift is expected on those events and resets the
 baseline.
@@ -190,7 +190,7 @@ End-to-end, against a stub ollama server (`/api/tags`, `/api/show`, `/api/versio
 
 - Removing a `<system-reminder>` block means the model sees that reminder only in the
   trailing `<environment>` item for the turn it changed.
-- The mirror is a cache: delete `~/.cache/omp-ollama-cache/models.json` to force a fresh
+- The mirror is a cache: delete `~/.cache/ollama-cache-pi/models.json` to force a fresh
   probe.
 - Costs are 0 for local ollama, so `/ollama-usage` reports tokens and speed rather than
   money; `cost` appears only if the model reports one.

@@ -1,5 +1,5 @@
 /**
- * omp-ollama-cache — prefix-cache maximizer, usage meter and model naming for
+ * ollama-cache-pi — prefix-cache maximizer, usage meter and model naming for
  * omp's ollama provider.
  *
  * Ollama's prefix cache is automatic: it keys on the exact bytes of
@@ -117,7 +117,7 @@ function cloudBase(): string {
 
 function modelsCachePath(): string {
 	const root = process.env.XDG_CACHE_HOME?.trim() || join(homedir(), ".cache");
-	return join(root, "omp-ollama-cache", "models.json");
+	return join(root, "ollama-cache-pi", "models.json");
 }
 
 //#endregion

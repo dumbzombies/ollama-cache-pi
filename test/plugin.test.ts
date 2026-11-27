@@ -551,9 +551,9 @@ describe("provider registration", () => {
     // the reader mis-parses silently downgrades the model. `input` is written as
     // an array; a reader comparing it to a string loses vision.
     const cache = `${STUB_ENV.XDG_CACHE_HOME}-mirror`;
-    mkdirSync(`${cache}/omp-ollama-cache`, { recursive: true });
+    mkdirSync(`${cache}/ollama-cache-pi`, { recursive: true });
     writeFileSync(
-      `${cache}/omp-ollama-cache/models.json`,
+      `${cache}/ollama-cache-pi/models.json`,
       JSON.stringify({
         version: 1,
         at: Date.now(),
@@ -575,7 +575,7 @@ describe("provider registration", () => {
   test("registers under the built-in local `ollama`, never `ollama-cloud`", async () => {
     // An empty catalog registers nothing at all (the host's own `ollama` rows
     // stand), so seed the mirror the way a previous run would have.
-    const cache = `${STUB_ENV.XDG_CACHE_HOME}/omp-ollama-cache`;
+    const cache = `${STUB_ENV.XDG_CACHE_HOME}/ollama-cache-pi`;
     mkdirSync(cache, { recursive: true });
     writeFileSync(
       `${cache}/models.json`,
