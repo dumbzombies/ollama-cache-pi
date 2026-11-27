@@ -416,7 +416,6 @@ export function displayName(id: string): string {
 	}
 	const joined = words
 		.join(" ")
-		.replace(/\bGPT OSS\b/, "GPT-OSS")
 		.replace(/\bGPT OSS\b/g, "GPT-OSS");
 	return joined ? `${joined}${suffix}` : id;
 }
@@ -465,7 +464,7 @@ function readModelMirror(): { models: OllamaModel[]; at: number } {
 					id: m.id,
 					name: typeof m.name === "string" && m.name ? m.name : displayName(m.id),
 					reasoning: m.reasoning === true,
-					input: m.input === "image" ? (["text", "image"] as ("text" | "image")[]) : (["text"] as ("text" | "image")[]),
+					input: Array.isArray(m.input) && m.input.includes("image") ? (["text", "image"] as ("text" | "image")[]) : (["text"] as ("text" | "image")[]),
 					contextWindow: typeof m.contextWindow === "number" && m.contextWindow > 0 ? m.contextWindow : 32_768,
 					maxTokens: typeof m.maxTokens === "number" && m.maxTokens > 0 ? m.maxTokens : 32_768,
 				},

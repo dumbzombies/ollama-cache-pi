@@ -546,6 +546,32 @@ describe("usableKey", () => {
 });
 
 describe("provider registration", () => {
+  test("a mirrored vision model stays vision-capable on a warm start", async () => {
+    // The mirror is what a restart renders before the probe answers, so a field
+    // the reader mis-parses silently downgrades the model. `input` is written as
+    // an array; a reader comparing it to a string loses vision.
+    const cache = `${STUB_ENV.XDG_CACHE_HOME}-mirror`;
+    mkdirSync(`${cache}/omp-ollama-cache`, { recursive: true });
+    writeFileSync(
+      `${cache}/omp-ollama-cache/models.json`,
+      JSON.stringify({
+        version: 1,
+        at: Date.now(),
+        models: [
+          { id: "llava:13b", name: "Llava 13B (Ollama)", reasoning: false, input: ["text", "image"], contextWindow: 4096, maxTokens: 4096 },
+        ],
+      }),
+    );
+    await withEnv({ ...STUB_ENV, XDG_CACHE_HOME: cache }, async () => {
+      const pi = fakePi();
+      await ollamaCacheExtension(pi as never);
+      const config = pi.providers.find((provider) => provider.id === "ollama")?.config ?? {};
+      const rows = (config.models ?? []) as { id: string; input?: string[] }[];
+      expect(rows.find((model) => model.id === "llava:13b")?.input).toEqual(["text", "image"]);
+      pi.hooks.get("session_shutdown")?.({}, {});
+    });
+  });
+
   test("registers under the built-in local `ollama`, never `ollama-cloud`", async () => {
     // An empty catalog registers nothing at all (the host's own `ollama` rows
     // stand), so seed the mirror the way a previous run would have.
