@@ -36,3 +36,31 @@
   `namespace/model:q4_K_M` → `Model Q4 K M (Ollama)`. The two ports copy it
   verbatim; a hand-rolled splitter produced wrong names, so keep this the
   single source.
+
+## 2026-11-27 (2) — placeholder credential leak (fixed in d9b2df3)
+
+- **Symptom:** `/ollama-usage` printed
+  `account: account HTTP 401 (key rejected or endpoint down)` on a machine with
+  no ollama.com key at all, and the usage command could not say "no key set".
+- **Cause:** registration under the built-in `ollama-cloud` provider requires a
+  key, so the plugin registers with the placeholder `"no-auth"`. The host's
+  registry then returns that same placeholder from
+  `getApiKeyForProvider("ollama-cloud")`, and both the command path and any other
+  consumer treated it as a real credential and queried ollama.com with it.
+  A 401 then reads like a rejected key rather than a missing one.
+- **Fix:** `usableKey(value)` (exported) rejects empty strings and the
+  placeholders `no-auth`, `local`, `missing`, `none`, `null`, `undefined`
+  (case-insensitive, trimmed). Applied in `envKey()`, in `cloudInfo()` (so a
+  placeholder never triggers a request at all) and on the command's registry
+  lookup. Tests pin all three: placeholder rejected, real key trimmed through,
+  `cloudInfo("no-auth")` makes zero HTTP requests.
+- **Invariant to preserve:** a value the plugin itself invented must never be
+  used as a credential. If another sentinel is ever added at registration time,
+  it belongs in `PLACEHOLDER_KEYS`.
+- **Verification on the real host:** omp `-p` turn through the plugin captured
+  `POST /v1/responses` with the leading user item reduced to `say hi`, volatile
+  bytes re-attached once as a trailing `<environment>` item, `tools` sorted
+  (`bash, edit, eval, glob, grep, read, task, todo`), `instructions` present; a
+  live ollama with no key now reports `account: no OLLAMA_CLOUD_KEY set and no
+  /login credential`, and with `OLLAMA_CLOUD_KEY` + a stub account endpoint the
+  full plan/credits/total/24h block renders.

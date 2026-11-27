@@ -34,13 +34,21 @@ Behaviour:
   to stderr through `debug()`; pure helpers stay silent.
 - Test hooks: `resetCloudCacheForTests()`, `resetDriftForTests()` (iterates the
   `driftResets` set each live instance joins), `probeSignalsForTests()`.
+- `usableKey(value)` (exported) rejects empty/placeholder credentials
+  (`no-auth`, `local`, `missing`, …) so the registration placeholder is never
+  sent to ollama.com as an account key.
 
 ## Verification
-- `bun test` → 22 pass / 0 fail (18 pure-helper + 4 factory/hook tests driving
-  the real default export through a FakePi).
+- `bun test` → 25 pass / 0 fail (pure helpers, 4 factory/hook tests driving the
+  real default export through a FakePi, and the placeholder-key contract).
 - `node node_modules/typescript/bin/tsc --noEmit` → exit 0.
 - `omp plugin list` → `omp-ollama-cache@0.6.0`; `~/.omp/plugins/node_modules/
-  omp-ollama-cache` symlinks here; `omp models` renders `ollama-cloud` rows.
+  omp-ollama-cache` symlinks here; `omp plugin doctor` → 10 ok / 0 warnings /
+  0 errors; `omp models` renders `ollama-cloud` rows.
+- Installed against a stub ollama: `omp -p --model ollama-cloud/qwen3-coder:30b`
+  returns an answer, the captured wire body shows the strip + sort + single
+  trailing `<environment>` item, and `/ollama-usage` renders both the keyless and
+  keyed account states.
 - Combined with the sibling ports (`ollama-cache-opencode`,
   `ollama-cache-hermes`) the same rule set is verified against a stub ollama on
   all three hosts.
