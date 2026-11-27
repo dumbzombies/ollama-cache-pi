@@ -1,0 +1,38 @@
+# Memory — ollama-cache-pi
+
+## 2026-11-27 — production pass and move
+
+- **Moved from `~/projects/omp-plugins/ollama-cache/omp-ollama-cache`** to this
+  repo; the old directory is gone and the project memory bank stayed behind at
+  `~/projects/omp-plugins/ollama-cache/.agents/` (it also covers the two ports).
+- **Re-linking a moved local install:** `omp plugin uninstall omp-ollama-cache`
+  answers "not installed" for a symlinked local install, and the symlink stays.
+  Working path: `rm ~/.omp/plugins/node_modules/omp-ollama-cache` then
+  `omp plugin install .` from the repo root.
+- **Layout is load-bearing:** `package.json` `omp.extensions`/`pi.extensions`
+  must point at `./extensions/ollama-cache.ts`; the host resolves it relative to
+  the package root, so a `src/` path after the move silently loads nothing.
+- **Drift baseline is module state**, so tests need a hook. `resetDriftForTests()`
+  iterates a `driftResets` set that each extension instance adds itself to and
+  removes on `session_shutdown` — a hook that only clears a module-global would
+  miss the instance variable.
+- **Probes are abortable and tracked** in a `controllers` set; shutdown aborts
+  them. `probeSignalsForTests()` exposes the live signals so the abort is
+  assertable without network timing assumptions.
+- **Return-`undefined` vs return-payload:** `before_provider_request` returns the
+  payload object it was given (the same reference) when it changed something, so
+  the host never has to merge a copy; a test pins that identity.
+- **System text is trimmed, user text is not.** The trim is part of
+  canonicalization (equal prompts must be byte-equal); trimming user text would
+  rewrite bytes the user wrote.
+- **Serialization gotcha:** join per-item `JSON.stringify` with `\u0000` and no
+  enclosing array. A closed `[…]` is never a prefix of its own growth, so
+  wrapping false-positives every turn.
+- **`tsc --noEmit` on this tree runs unpiped** — it has a known exit-1-with-no-
+  output mode when piped through `head`/`tail` on this device.
+- **Name formatting is the cross-repo contract** (`displayName` + `BRAND`
+  table + version fold): `deepseek-v4.1-flash-1017` → `DeepSeek V4.1 Flash
+  (Ollama)`, `qwen3-coder:30b` → `Qwen3 Coder 30B (Ollama)`,
+  `namespace/model:q4_K_M` → `Model Q4 K M (Ollama)`. The two ports copy it
+  verbatim; a hand-rolled splitter produced wrong names, so keep this the
+  single source.
