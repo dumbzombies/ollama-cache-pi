@@ -137,3 +137,39 @@
   which catalog before overriding one. `grep -o 'id:"ollama[^}]*' dist/cli.js`
   in `@oh-my-pi/pi-coding-agent` shows both built-ins; overriding a hosted id
   with a local baseUrl silently deletes the user's hosted model list.
+
+## 2026-11-27 (6) — published, renamed, and aligned with the mistral-vibe trio
+
+- **Published:** `dumbzombies/ollama-cache-pi`, `-opencode`, `-hermes` are now
+  public repos with `main` as the default branch, pushed from
+  `~/projects/ollama-cache-{pi,opencode,hermes}`. Local branches were `master`;
+  `git branch -M main` before the first push so the README install commands,
+  the opencode `curl | bash` one-liner, and the raw URLs all resolve.
+- **Renamed `omp-ollama-cache` → `ollama-cache-pi`** (package name, plugin id,
+  mirror dir, README heading). The vibe trio names each package after its repo;
+  keeping the old id meant `omp plugin install github:dumbzombies/ollama-cache-pi`
+  installed a plugin whose id disagreed with the repo, and the plugin list read
+  `omp-ollama-cache@0.6.0`. Consequences handled: re-linked the local install,
+  deleted the stale `omp-ollama-cache` lockfile entry (`omp plugin doctor`
+  reported `⚠ orphan`), and moved the mirror.
+- **Mirror path changed** to `~/.cache/ollama-cache-pi/models.json`. The old
+  `~/.cache/omp-ollama-cache/` is dead — an existing install silently loses its
+  warm start after this rename unless the file is moved (done here).
+- **README structure now matches the vibe family** (Install / First run /
+  Models / How it runs / Configuration / Troubleshooting / Tests / Limits /
+  License) with GitHub install commands. The old text still claimed registration
+  "under the built-in `ollama-cloud` provider" in four places — stale since
+  `8f50e65`; anyone reading it would have re-introduced the catalog-deleting bug.
+- **Real bug found and fixed while cross-checking the ports:** `readModelMirror`
+  compared the stored `input` field to the string `"image"`, but the writer and
+  the probe store an array (`["text","image"]`). A warm start therefore silently
+  downgraded every mirrored model to text-only. Fix: `Array.isArray(m.input) &&
+  m.input.includes("image")`, with a regression test proven to fail on the old
+  line. The opencode port does not persist vision at all (its `OllamaModel` has
+  no vision field), so it was never affected.
+- **Cross-port drift worth keeping aligned:** all three duplicate `displayName`
+  and its `GPT OSS → GPT-OSS` normalization. The pi and opencode copies ran the
+  same `.replace()` twice (first without `/g`, then with it) — harmless but two
+  implementations of one rule; both are now the single `/g` form, and hermes
+  uses `re.sub(r"\bGPT OSS\b", …)` so a `gpt-oss:20b` tag yields `GPT-OSS 20B`
+  in every host.
