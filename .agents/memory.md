@@ -64,3 +64,16 @@
   live ollama with no key now reports `account: no OLLAMA_CLOUD_KEY set and no
   /login credential`, and with `OLLAMA_CLOUD_KEY` + a stub account endpoint the
   full plan/credits/total/24h block renders.
+
+## 2026-11-27 (3) — installed-state snapshot (no code changes)
+
+- **Current installed state, re-verified:** `omp plugin list` →
+  `omp-ollama-cache@0.6.0`; symlink
+  `~/.omp/plugins/node_modules/omp-ollama-cache` → this repo; lockfile
+  `enabled: true`; `omp plugin doctor` → 10 ok / 0 warnings / 0 errors. Gates:
+  `bun test` 25/25, `tsc --noEmit` exit 0.
+- **Nothing changed since `cb0c13f`.** Any future sync that finds a clean tree
+  and these numbers means "no work landed", not "sync missed something".
+- **Reinstall recipe stays:** `rm ~/.omp/plugins/node_modules/omp-ollama-cache`
+  then `omp plugin install .` from the repo root — `omp plugin uninstall` reports
+  "not installed" for a linked local package.
