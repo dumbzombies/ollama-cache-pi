@@ -1,0 +1,28 @@
+{
+  "name": "omp-ollama-cache",
+  "version": "0.6.0",
+  "description": "Ollama prefix-cache maximizer for omp and pi: byte-stable prompts, local model registration under ollama-cloud, /ollama-usage",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["pi-package", "omp-plugin", "ollama", "prefix-cache"],
+  "main": "./extensions/ollama-cache.ts",
+  "files": ["extensions"],
+  "omp": {
+    "extensions": ["./extensions/ollama-cache.ts"]
+  },
+  "pi": {
+    "extensions": ["./extensions/ollama-cache.ts"]
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "18.14.0",
+    "@types/bun": "^1.4.5",
+    "typescript": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}
