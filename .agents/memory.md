@@ -77,3 +77,24 @@
 - **Reinstall recipe stays:** `rm ~/.omp/plugins/node_modules/omp-ollama-cache`
   then `omp plugin install .` from the repo root — `omp plugin uninstall` reports
   "not installed" for a linked local package.
+
+## 2026-11-27 (4) — coexistence with the other installed omp plugins
+
+- **No id collisions.** The other installed plugins register their own provider
+  ids — `freepi` (freepi-plugin), `mistral-vibe` (mistral-vibe-pi),
+  `minimax-plan` (minimax-pi) — while this one only overrides the *built-in*
+  `ollama-cloud` provider. That override is the design, not a duplicate
+  registration; `omp models` legitimately shows both `ollama` (omp's own keyless
+  local provider) and `ollama-cloud` (the overridden row set) when a local ollama
+  answers.
+- **Hooks are additive, not exclusive.** `session_start` / `session_shutdown` are
+  also registered by chisle and pi-agent-notify; the host runs every handler, so
+  sharing a hook name is safe. Only `before_provider_request` (this plugin) and
+  `registerCommand("ollama-usage")` matter for uniqueness, and both are unique.
+- **Verified install:** `omp plugin doctor` → 10 ok / 0 warnings / 0 errors, with
+  `plugin:omp-ollama-cache: v0.6.0` listed; one lockfile entry
+  (`enabled: true`); one symlink in `~/.omp/plugins/node_modules/`.
+- **Checking for conflicts again later:** `grep -rhoE 'registerProvider\(\s*"[^"]+"'
+  ~/.omp/plugins/node_modules/<plugin>` per plugin, and
+  `omp models` provider headings — a duplicate id shows up as one heading
+  replaced, not two headings.
