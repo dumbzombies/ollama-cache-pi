@@ -6,7 +6,7 @@ rate by keeping outgoing prompt bytes stable, registers the local ollama models
 under omp's built-in `ollama` provider with human names, and reports usage via
 `/ollama-usage`. Published and installed.
 
-## Current (v0.6.0, HEAD `7d70310`, public `dumbzombies/ollama-cache-pi`, branch `main`)
+## Current (v0.6.0, public `dumbzombies/ollama-cache-pi`, branch `main`, code as of `7d70310` — later commits here only touch this bank)
 
 Layout mirrors the mistral-vibe trio: `extensions/ollama-cache.ts` (single file,
 self-contained), `test/plugin.test.ts`, `LICENSE`, `README.md`, `package.json`

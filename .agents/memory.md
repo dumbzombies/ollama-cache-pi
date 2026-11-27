@@ -173,3 +173,13 @@
   implementations of one rule; both are now the single `/g` form, and hermes
   uses `re.sub(r"\bGPT OSS\b", …)` so a `gpt-oss:20b` tag yields `GPT-OSS 20B`
   in every host.
+
+## 2026-11-27 (7) — sync hygiene: do not record a HEAD you are about to move
+
+- `state.md` had `HEAD <sha>`, but writing that file is a commit, so the recorded
+  sha was always one behind. Chased it twice before settling on the right shape:
+  describe the code by version + commit sha labelled **"code as of `<sha>` — later
+  commits here only touch this bank"**. The sha is then a true statement about
+  the source tree rather than a claim about the repo tip.
+- No source changed in this pass; `bun test` 27/27 and `tsc --noEmit` clean
+  against the same tree.
