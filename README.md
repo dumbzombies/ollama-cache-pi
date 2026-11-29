@@ -7,7 +7,8 @@ Ollama's prefix cache is automatic and client-invisible: it keys on the exact by
 system prompt + tool schemas + message prefix and reports the hit as
 `prompt_eval_cached_count` (omp surfaces it as `usage.cacheRead`). This plugin never
 memoizes responses, dedupes requests or wraps `fetch`. It only stabilizes the bytes omp
-already sends, registers the local ollama models with human names, and reports usage.
+already sends, merges the local ollama models into the built-in **Ollama Cloud**
+provider under human names, and reports usage.
 
 Measured on a live session (`ollama-cloud/deepseek-v4.1-flash:1017`, 49 turns, 2.3M prompt
 tokens): 94.4% of prompt tokens came from cache, $0.0547 spent against $0.3745 for the same
@@ -28,8 +29,9 @@ pi install git:github.com/dumbzombies/ollama-cache-pi
 ```
 
 Install both if you use both agents; they are independent and share only the model mirror.
-No key needed — ollama is keyless and the provider is registered with the constant `local`
-placeholder. Point it elsewhere with `OLLAMA_BASE_URL`.
+A hosted model uses the `ollama-cloud` credential you already have from `/login`. Local
+models point at your own server — set `OLLAMA_BASE_URL` if it is not
+`http://127.0.0.1:11434`.
 
 Check the install:
 
@@ -55,20 +57,28 @@ Restart the agent, then:
 /ollama-usage   server, loaded models, cache hit rate, latency, account block
 ```
 
-A cold start probes `/api/tags` + `/api/show` once (six models at a time, 1.2 s deadline)
-and mirrors the result; later starts render names with no probe at all.
+The hosted half renders immediately from omp's catalog cache. A local probe then refreshes
+`/api/tags` + `/api/show` once (six models at a time) and the merged list updates when it
+settles; a server that is down costs no startup delay.
 
 ## Models
 
-The list is discovered, not hardcoded — every tag on your server registers under omp's
-built-in **`ollama`** provider with a display name and the capabilities `/api/show`
-reports:
+Two catalogs become one list under omp's built-in **`ollama-cloud`** provider:
+
+- **hosted rows** — the catalog omp already caches (see below), every label rewritten by
+  the same naming rule;
+- **local rows** — every tag on your server, with the capabilities `/api/show` reports and
+  `baseUrl` pointed at your own server.
 
 ```
-deepseek-v4.1-flash-1017  →  DeepSeek V4.1 Flash (Ollama)
+deepseek-v4.1-flash       →  DeepSeek V4.1 Flash (Ollama)
+beam                      →  Beam (Ollama)
 qwen3-coder:30b           →  Qwen3 Coder 30B (Ollama)
 gpt-oss:20b               →  GPT-OSS 20B (Ollama)
 ```
+
+Two ids can reduce to the same label (`deepseek-v4-flash` and `deepseek-v4-flash:0731`), so
+a colliding name keeps its id after a `·`. Every label in the picker is unique.
 
 Context window comes from `num_ctx` / `*context_length`; `thinking` and `vision` come from
 the model's capabilities. A reasoning model registers a
@@ -78,17 +88,25 @@ selector offers real levels. Embedding and rerank tags are skipped.
 The catalog is mirrored to `${XDG_CACHE_HOME:-~/.cache}/ollama-cache-pi/models.json`, so a
 restart is named before the server answers.
 
-Registration never touches `ollama-cloud`: that built-in is the hosted service, whose
-catalog comes from `https://ollama.com/api/tags` and whose credential comes from `/login`.
-Overriding it replaced 57 cloud rows with the handful of local ones and shadowed the login
-key with the placeholder — measured, see `.agents/memory.md`.
+**How the hosted half is preserved.** An extension `models` list *replaces* a provider's
+catalog, so the override has to reproduce the hosted rows instead of dropping them. It reads
+them from omp's own cache (`~/.omp/agent/models.db`, table `model_cache`) rather than
+probing `https://ollama.com/api/tags`: the host expands 25 wire names into ~62 catalog rows
+through a bundled map, so a plugin-side probe would silently shrink your list. If that cache
+cannot be read, the plugin registers **nothing** and leaves the host's rows untouched rather
+than replacing them with the local handful.
+
+Hosted rows are served on `openai-responses`, not `/api/chat`: the native wire 400s on
+message part arrays and reports no cached tokens. See `docs/wire-choice.md`.
 
 ## How it runs
 
 In-process. No server, no child process, no port, no timer that outlives the session.
 
-1. **Byte-stable prefix.** `before_provider_request` moves per-request volatile content out
-   of the head of the request and re-attaches it once at the tail:
+1. **Byte-stable prefix.** `before_provider_request` runs **only for ollama requests** (it
+   fires for every provider, so it first checks the active model's provider — other
+   providers' payloads are returned untouched). On those requests it moves per-request
+   volatile content out of the head and re-attaches it once at the tail:
    - `<system-reminder>` blocks carrying a date or working directory are cut from the
      system text and the first user turn (fenced code and user-authored text are never
      touched);

@@ -43,7 +43,6 @@ const PROBE_TIMEOUT_MS = 2500;
 /** Model metadata cache: long enough to make a first token fast, short enough to see new tags. */
 const PROBE_CACHE_MS = 5 * 60_000;
 /** How long a cold start waits for model names before registering what it has. */
-const STARTUP_WAIT_MS = 1200;
 /** Server-shape probe cache for `/ollama-usage`. */
 const SERVER_CACHE_MS = 3_000;
 /** Statuses worth retrying on the cloud account API (mirrors mistral-vibe). */
@@ -94,9 +93,6 @@ export function wireCompat(wire: string): Record<string, unknown> {
  */
 const PLACEHOLDER_KEYS = new Set(["no-auth", "local", "missing", "none", "null", "undefined"]);
 
-/** Key sent to a local ollama, which ignores it; satisfies runtime validation. */
-const LOCAL_PLACEHOLDER_KEY = "local";
-
 /** A credential worth using, or undefined for an empty/placeholder value. */
 export function usableKey(value: unknown): string | undefined {
 	if (typeof value !== "string") return undefined;
@@ -108,6 +104,37 @@ export function usableKey(value: unknown): string | undefined {
 /** Cloud credential override for scripted use; /login is the primary source. */
 function envKey(): string | undefined {
 	return usableKey(process.env.OLLAMA_CLOUD_KEY);
+}
+
+/**
+ * The `/login` credential for `ollama-cloud`, read the way the host stores it.
+ *
+ * Registration happens in the extension factory, before any model context
+ * exists, so `getApiKeyForProvider` is unavailable there. Registering a
+ * placeholder instead would SHADOW the real credential (measured: HTTP 401
+ * from `https://ollama.com/api/chat`), so the stored key is read directly and
+ * `OLLAMA_CLOUD_KEY` stays the scripted override.
+ */
+export function storedCloudKey(): string | undefined {
+	const fromEnv = usableKey(process.env.OLLAMA_CLOUD_KEY);
+	if (fromEnv) return fromEnv;
+	let db: { query(sql: string): { get(): unknown }; close(): void } | undefined;
+	try {
+		const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+		const configDir = process.env.OMP_CONFIG_DIR?.trim() || join(homedir(), ".omp", "agent");
+		db = new Database(join(configDir, "agent.db"), { readonly: true });
+		const row = db.query("select data from auth_credentials where provider = 'ollama-cloud' limit 1").get() as
+			| { data?: string }
+			| null;
+		if (!row?.data) return undefined;
+		const parsed: unknown = JSON.parse(row.data);
+		return usableKey(rec(parsed)?.key);
+	} catch (error) {
+		debug(`cloud credential unreadable: ${String(error)}`);
+		return undefined;
+	} finally {
+		db?.close();
+	}
 }
 
 /** Account API host; `OLLAMA_CLOUD_URL` points it at a mirror or a test double. */
@@ -263,8 +290,22 @@ interface ContentView {
 	set(text: string): void;
 }
 
-function contentView(content: unknown): ContentView | undefined {
-	if (typeof content === "string") return { text: content, set: () => undefined };
+/**
+ * A readable/writable view of a message's content.
+ *
+ * Array content is mutated in place. String content can only be written back
+ * through `write`, so every caller that may rewrite must supply one: without
+ * it a chat/completions message silently ignores every sanitation pass.
+ */
+function contentView(content: unknown, write?: (next: string) => void): ContentView | undefined {
+	if (typeof content === "string") {
+		return {
+			text: content,
+			set: next => {
+				write?.(next);
+			},
+		};
+	}
 	if (!Array.isArray(content)) return undefined;
 	const texts: string[] = [];
 	for (const block of content) {
@@ -294,6 +335,37 @@ function contentView(content: unknown): ContentView | undefined {
 			for (const { index } of [...blocks].slice(1).reverse()) content.splice(index, 1);
 		},
 	};
+}
+
+/**
+ * ollama.com's chat wire decodes `messages[].content` as a Go `string`; the
+ * host serializes turns that came from a messages-style client as
+ * OpenAI-responses parts (`[{type:"input_text",text}]`) and ollama answers
+ * 400 `cannot unmarshal array into Go struct field Alias.content`.
+ * Flatten text parts to one string, keeping images well-framed as data URIs.
+ *
+ * Returns undefined for anything it must not rewrite: non-arrays, and any
+ * part list carrying a type outside text/image (`tool_use`, `tool_result`,
+ * `thinking`, …). Serializing those to a string silently deletes them from a
+ * foreign wire, so an unknown part aborts the whole flatten.
+ */
+export function flattenParts(content: unknown): string | undefined {
+	if (!Array.isArray(content)) return undefined;
+	const texts: string[] = [];
+	const images: string[] = [];
+	for (const block of content) {
+		const part = rec(block);
+		if (!part) return undefined;
+		if ((part.type === "text" || part.type === "input_text" || part.type === "output_text") && typeof part.text === "string")
+			texts.push(part.text);
+		else if (part.type === "image_url" || part.type === "input_image") {
+			const url = typeof part.image_url === "string" ? part.image_url : rec(part.image_url)?.url;
+			if (typeof url === "string") images.push(`[image: ${url}]`);
+			else return undefined;
+		} else return undefined;
+	}
+	if (texts.length === 0 && images.length === 0) return "";
+	return [...texts, ...images].join("\n");
 }
 
 //#endregion
@@ -337,6 +409,11 @@ interface OllamaModel {
 	input: ("text" | "image")[];
 	contextWindow: number;
 	maxTokens: number;
+	/** Per-model wire routing: hosted rows and local rows share one provider. */
+	api?: string;
+	baseUrl?: string;
+	/** Hosted rows carry the host's own extras (omitMaxOutputTokens, compat, …). */
+	extra?: Rec;
 }
 
 const BRAND: Record<string, string> = {
@@ -447,7 +524,95 @@ export function toProviderModel(model: OllamaModel) {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: model.contextWindow,
 		maxTokens: model.maxTokens,
+		...(model.api ? { api: model.api } : {}),
+		...(model.baseUrl ? { baseUrl: model.baseUrl } : {}),
+		...model.extra,
 	};
+}
+
+/**
+ * Wire the hosted catalog is served on.
+ *
+ * `/api/chat` (`ollama-chat`) decodes `messages[].content` as a Go string, so
+ * part arrays 400 (`cannot unmarshal array into Go struct field Alias.content`)
+ * and it reports `prompt_eval_cached_count: 0` even on a fully reused prefix.
+ * `openai-responses` accepts the parts and reports `cached_tokens`; measured on
+ * a stable 7.2k prefix. See docs/wire-choice.md.
+ */
+const HOSTED_WIRE = "openai-responses";
+
+/** Host catalog location: omp's own model cache, read-only. */
+function hostCachePath(): string {
+	const configDir = process.env.OMP_CONFIG_DIR?.trim() || join(homedir(), ".omp", "agent");
+	return join(configDir, "models.db");
+}
+
+/**
+ * The host's own `ollama-cloud` catalog, in the order it would render.
+ *
+ * omp expands `/api/tags` through a bundled reference map (25 wire names → 62
+ * catalog rows), so probing the API ourselves would REGRESS the catalog: the
+ * rows the host knows but the API omits would vanish. The host persists its
+ * answer in `models.db`; reading that keeps the exact set the user already has
+ * and makes the override a pure rename + wire fix instead of a replacement.
+ *
+ * Returns [] when the cache is absent/unreadable — the caller then leaves the
+ * provider alone rather than registering an empty catalog, which would delete
+ * every hosted row.
+ */
+export function readHostCatalog(): OllamaModel[] {
+	let db: { query(sql: string): { get(): unknown }; close(): void } | undefined;
+	try {
+		const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+		db = new Database(hostCachePath(), { readonly: true });
+		const row = db
+			.query(
+				"select models from model_cache where provider_id = 'ollama-cloud' " +
+					"order by authoritative desc, updated_at desc limit 1",
+			)
+			.get() as { models?: string } | null;
+		if (!row?.models) return [];
+		const parsed: unknown = JSON.parse(row.models);
+		if (!Array.isArray(parsed)) return [];
+		const models: OllamaModel[] = [];
+		for (const entry of parsed) {
+			const record = rec(entry);
+			const id = typeof record?.id === "string" ? record.id : undefined;
+			if (!record || !id) continue;
+			const input = Array.isArray(record.input) && record.input.includes("image") ? ["text", "image"] : ["text"];
+			models.push({
+				id,
+				// Names are re-derived below: the host stores the raw id for most
+				// rows, which is the complaint this override exists to fix.
+				name: displayName(id),
+				reasoning: Boolean(record.reasoning),
+				input: input as ("text" | "image")[],
+				contextWindow: typeof record.contextWindow === "number" ? record.contextWindow : 32_768,
+				maxTokens: typeof record.maxTokens === "number" ? record.maxTokens : 8_192,
+				// The host pins `ollama-chat` for every hosted row. That wire is the
+				// one that 400s on parts arrays and reports no cached tokens, so the
+				// override routes them to `openai-responses` (docs/wire-choice.md).
+				api: HOSTED_WIRE,
+				baseUrl: typeof record.baseUrl === "string" ? record.baseUrl : undefined,
+				extra: catalogExtras(record),
+			});
+		}
+		return models;
+	} catch (error) {
+		debug(`host catalog unreadable: ${String(error)}`);
+		return [];
+	} finally {
+		db?.close();
+	}
+}
+
+/** Host fields worth carrying through the override (capabilities, compat). */
+function catalogExtras(record: Rec): Rec {
+	const extras: Rec = {};
+	for (const key of ["thinking", "omitMaxOutputTokens", "compat", "identity", "requiresGlyphTokenization", "supportsAssistantPrefill", "supportsComputerUse"]) {
+		if (key in record) extras[key] = record[key];
+	}
+	return extras;
 }
 
 function readModelMirror(): { models: OllamaModel[]; at: number } {
@@ -964,6 +1129,8 @@ interface WireContext {
 	items: unknown[];
 	/** Top-level system text (`instructions`) for the responses wire. */
 	instructions?: { get(): string; set(value: string): void };
+	/** True for a chat/completions wire, where `content` is a plain string. */
+	stringContent: boolean;
 }
 
 function wireContext(payload: Rec): WireContext | undefined {
@@ -980,6 +1147,7 @@ function wireContext(payload: Rec): WireContext | undefined {
 							},
 						}
 					: undefined,
+			stringContent: false,
 		};
 	}
 	const messages = payload.messages;
@@ -991,13 +1159,35 @@ function wireContext(payload: Rec): WireContext | undefined {
 			items: messages,
 			instructions: system
 				? (() => {
-						const view = contentView(system.content);
+						const view = contentView(system.content, next => {
+							system.content = next;
+						});
 						return view ? { get: () => view.text, set: (value: string) => view.set(value) } : undefined;
 					})()
 				: undefined,
+			stringContent: true,
 		};
 	}
 	return undefined;
+}
+
+/**
+ * Whether this request is going to ollama at all.
+ *
+ * `before_provider_request` fires for EVERY provider, so without this gate the
+ * canonicalization pass rewrites other providers' payloads: parts arrays are
+ * flattened (destroying `tool_use`/`tool_result`/`thinking`), system text is
+ * stripped of lines that are not ours, and an `<environment>` user turn is
+ * appended to a conversation that never asked for one. The host hands the
+ * active model to every handler context, so `ctx.model.provider` is the
+ * discriminator; when the runtime gives no model at all (tests, future hosts)
+ * the request is left alone rather than guessed at.
+ */
+export function targetsOllama(ctx: unknown): boolean {
+	const model = rec(rec(ctx)?.model);
+	const provider = model?.provider;
+	if (typeof provider !== "string" || provider.length === 0) return false;
+	return provider === "ollama" || provider === "ollama-cloud" || provider.startsWith("ollama-");
 }
 
 function itemRole(item: unknown): string | undefined {
@@ -1041,79 +1231,71 @@ export default async function ollamaCacheExtension(pi: ExtensionAPI): Promise<vo
 		driftResets.delete(resetDrift);
 	});
 
-	// Model rows: static `models` render named the moment the registry is
-	// composed, and `fetchDynamicModels` replaces the implicit discovery rows
-	// with the same names (a static overlay alone loses to that discovery).
-	// The mirror makes a restart named with no probe at all.
+	// One provider, one list: the built-in `ollama-cloud` row set is REPLACED
+	// with the host's own hosted catalog (renamed by `displayName`) plus the
+	// local server's models. Registering under `ollama` instead leaves two
+	// half-populated providers in the picker, which is what this replaces.
+	// A `models` list replaces a provider's catalog (`applyExtension`), so the
+	// hosted rows must come from the host's own cache — see readHostCatalog.
 	let registered = "";
-	// The built-in `ollama` provider is keyless (`validatesCredentials: false`),
-	// so registration needs no credential at all: the /login key belongs to
-	// `ollama-cloud` and is read only for the account block, in the command.
-	const registerModels = async (models: OllamaModel[]) => {
-		const signature = models.map(m => `${m.id}|${m.name}|${m.contextWindow}|${m.reasoning}|${m.input.length}`).join("\n");
+	const localModels = () => {
+		const probed = readModelMirror().models;
+		return probed.map(model => ({ ...model, api: wireApi(), baseUrl: `${ollamaBaseUrl()}/v1` }));
+	};
+	const registerAll = async () => {
+		const hosted = readHostCatalog();
+		const local = localModels();
+		// Never register a partial catalog. Hosted rows are the bulk of the list
+		// and the reason the override exists; if the host cache cannot be read
+		// (first run, wiped profile), registering local rows alone REPLACES the
+		// hosted catalog and looks like "ollama.com lost my models" — the exact
+		// regression this provider choice already caused once. Wait for a
+		// readable catalog instead; the host's own rows stay untouched.
+		if (hosted.length === 0) return;
+		// Two ids can reduce to the same words (`deepseek-v4-flash` vs
+		// `deepseek-v4-flash:0731`): the picker would show duplicate labels, so a
+		// colliding row keeps its id in the name.
+		const seen = new Map<string, number>();
+		for (const model of hosted) seen.set(model.name, (seen.get(model.name) ?? 0) + 1);
+		for (const model of hosted) {
+			if ((seen.get(model.name) ?? 0) > 1) model.name = `${model.name} · ${model.id}`;
+		}
+		const signature = [...hosted, ...local]
+			.map(m => `${m.id}|${m.name}|${m.api}|${m.contextWindow}|${m.reasoning}|${m.input.length}`)
+			.join("\n");
 		if (signature === registered) return;
-		registered = signature;
+		const apiKey = storedCloudKey();
 		try {
-			const named = models.map(toProviderModel);
-			// Register under the BUILT-IN **`ollama`** provider (local, keyless),
-			// never `ollama-cloud`: both exist, and `ollama-cloud` is the hosted
-			// service whose catalog the host fetches from `https://ollama.com/api/tags`
-			// with the /login credential. Overriding that id replaced 57 cloud rows
-			// with the handful of local ones and shadowed the account key with the
-			// registration placeholder — measured, see .agents/memory.md.
-			// It is keyless in spirit (the host row declares
-			// `validatesCredentials: false`), but runtime registration still demands
-			// a non-empty key whenever models are defined — hence the constant below.
-			pi.registerProvider("ollama", {
-				baseUrl: `${ollamaBaseUrl()}/v1`,
-				api: wireApi() as never,
-				compat: wireCompat(wireApi()) as never,
-				// Runtime registration requires a non-empty key whenever models are
-				// defined, and a local ollama ignores the header. A constant, never
-				// the `ollama-cloud` /login credential: that key belongs to the
-				// hosted service and must not be offered to localhost.
-				apiKey: LOCAL_PLACEHOLDER_KEY,
-				// `models` make the names visible immediately; `fetchDynamicModels`
-				// is what wins the catalog merge (a runtime discovery replaces the
-				// implicit rows, where a static overlay alone does not).
-				...(named.length > 0 ? { models: named } : {}),
-				// Discovery is authoritative, so it must never answer empty when a
-				// usable catalog is known: an empty reply would erase the rows.
-				fetchDynamicModels: async () => {
-					const probed = await probeModels().catch(() => [] as OllamaModel[]);
-					if (probed.length > 0) return probed.map(toProviderModel);
-					const cached = readModelMirror().models;
-					return (cached.length > 0 ? cached : named).map(toProviderModel);
-				},
+			pi.registerProvider("ollama-cloud", {
+				name: "Ollama Cloud",
+				// Provider-level defaults for rows that do not carry their own api:
+				// the hosted wire is openai-responses because `/api/chat` neither
+				// reports `prompt_eval_cached_count` nor accepts parts arrays (see
+				// docs/wire-choice.md); local rows override with their own baseUrl.
+				baseUrl: cloudBase(),
+				api: HOSTED_WIRE as never,
+				compat: { supportsStore: false } as never,
+				...(apiKey ? { apiKey } : {}),
+				models: [...hosted, ...local].map(toProviderModel),
 			} as never);
+			registered = signature;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			pi.logger.warn(`[ollama-cache] could not register ollama models: ${message}`);
+			pi.logger.warn(`[ollama-cache] could not register ollama-cloud models: ${message}`);
 		}
 	};
 
-	// Names must be in place before the host renders its model list, so a cold
-	// mirror waits for the probe — bounded, because a server that is down must
-	// not delay startup beyond this deadline.
-	const mirrored = readModelMirror();
-	await registerModels(mirrored.models);
-	// A mirror of any age renders correct names; only a cold cache is worth
-	// waiting for, and only up to the deadline.
-	// A probe already running is upgraded in place: registering again once it
-	// settles replaces the id-only rows above with named, typed ones. A mirror
-	// of any age already carries the names, so only a cold cache waits — and
-	// bounded, because a server that is down must not delay startup.
+	// Names must be in place before the host renders its model list.
+	await registerAll();
+	// A local probe upgrades the rows once it settles; the hosted half is
+	// already complete, so nothing waits on the server being up.
 	void probeModels()
 		.then(async models => {
-			if (models.length > 0) await registerModels(models);
+			if (models.length === 0) return;
+			writeModelMirror(models);
+			await registerAll();
 		})
 		.catch(() => undefined);
-	if (mirrored.models.length === 0) {
-		await Promise.race([
-			probeModels(),
-			new Promise<void>(resolve => setTimeout(resolve, STARTUP_WAIT_MS).unref?.()),
-		]);
-	}
 
 	const onReset = () => {
 		resetDrift();
@@ -1139,7 +1321,11 @@ export default async function ollamaCacheExtension(pi: ExtensionAPI): Promise<vo
 	});
 
 	// --- prefix canonicalization + append-only assert ---
-	pi.on("before_provider_request", (event, _ctx) => {
+	// This hook fires for every provider, so it must first establish that the
+	// request is ours: rewriting another provider's payload flattens tool parts
+	// and injects an `<environment>` turn into its conversation.
+	pi.on("before_provider_request", (event, ctx) => {
+		if (!targetsOllama(ctx)) return undefined;
 		const payload = rec(event.payload);
 		if (!payload) return undefined;
 		const wire = wireContext(payload);
@@ -1148,6 +1334,21 @@ export default async function ollamaCacheExtension(pi: ExtensionAPI): Promise<vo
 
 		const collect: string[] = [];
 		let touched = false;
+
+		// Part arrays on a messages wire are a client artifact, not ollama's
+		// schema: flatten before anything else reads the content so the stripping
+		// pass below writes back into a plain string.
+		if (Array.isArray(payload.messages)) {
+			for (const item of wire.items) {
+				const message = rec(item);
+				if (!message) continue;
+				const flat = flattenParts(message.content);
+				if (flat !== undefined) {
+					message.content = flat;
+					touched = true;
+				}
+			}
+		}
 
 		// System text: reset clock/cwd bytes to fixed placeholders, and drop the
 		// trailing whitespace so equal prompts really are equal byte for byte.
@@ -1163,10 +1364,22 @@ export default async function ollamaCacheExtension(pi: ExtensionAPI): Promise<vo
 		}
 
 		// Leading user/developer turn: only the injected reminder block moves.
-		const first = wire.items[0];
+		// On a chat wire the head is the system message (sometimes several), so
+		// the first turn is the first item after them — reading `items[0]` there
+		// found a system row and skipped the pass entirely.
+		const leadIndex = wire.stringContent
+			? wire.items.findIndex(item => {
+					const role = itemRole(item);
+					return role !== undefined && role !== "system";
+				})
+			: 0;
+		const first = leadIndex >= 0 ? wire.items[leadIndex] : undefined;
 		const firstRole = itemRole(first);
 		if (firstRole === "user" || firstRole === "developer") {
-			const view = contentView(rec(first)?.content);
+			const message = rec(first);
+			const view = contentView(message?.content, next => {
+				if (message) message.content = next;
+			});
 			if (view && hasReminder(view.text)) {
 				const result = sanitizeText(view.text, collect, false);
 				if (result.changed) {
@@ -1240,7 +1453,13 @@ export default async function ollamaCacheExtension(pi: ExtensionAPI): Promise<vo
 			// new turn: repeating identical bytes every request grows the context
 			// and burns a cached read on nothing.
 			if (!hasReminder(newestText) && !alreadyShipped) {
-				wire.items.push({ role: "user", content: [{ type: "input_text", text: block }] });
+				// The chat wire takes `content` as a Go string: an `input_text` parts
+				// array here is exactly the shape ollama answers 400 on.
+				wire.items.push(
+					wire.stringContent
+						? { role: "user", content: block }
+						: { role: "user", content: [{ type: "input_text", text: block }] },
+				);
 				touched = true;
 			}
 		}

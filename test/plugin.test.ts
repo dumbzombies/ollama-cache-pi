@@ -1,6 +1,128 @@
 /// <reference types="bun-types/test-globals" />
 import { mkdirSync, writeFileSync } from "node:fs";
-import ollamaCacheExtension, { cloudInfo, displayName, firstDiffOffset, formatUsage, readCloudInfo, probeSignalsForTests, resetCloudCacheForTests, resetDriftForTests, sanitizeText, usableKey, toProviderModel, wireCompat } from "../extensions/ollama-cache.js";
+import ollamaCacheExtension, { cloudInfo, displayName, firstDiffOffset, formatUsage, readCloudInfo, probeSignalsForTests, resetCloudCacheForTests, resetDriftForTests, sanitizeText, flattenParts, usableKey, toProviderModel, wireCompat, targetsOllama } from "../extensions/ollama-cache.js";
+
+describe("flattenParts", () => {
+	test("text parts join into one string", () => {
+		expect(flattenParts([{ type: "input_text", text: "a" }, { type: "text", text: "b" }])).toBe("a\nb");
+		expect(flattenParts([{ type: "input_image", image_url: { url: "data:image/png;base64,AA" } }])).toBe(
+			"[image: data:image/png;base64,AA]",
+		);
+		expect(flattenParts([{ type: "input_text", text: "a" }, { type: "input_image", image_url: "data:image/png;base64,BB" }])).toBe(
+			"a\n[image: data:image/png;base64,BB]",
+		);
+		expect(flattenParts([])).toBe("");
+		// Strings and non-arrays are the host's own wire shapes: leave them alone.
+		expect(flattenParts("plain")).toBeUndefined();
+		expect(flattenParts(undefined)).toBeUndefined();
+	});
+
+	test("part lists with non-text types are refused, not serialized away", () => {
+		// Flattening these would delete data from a wire that is not ours.
+		expect(flattenParts([{ type: "tool_result", tool_use_id: "t1", content: "file body" }])).toBeUndefined();
+		expect(flattenParts([{ type: "text", text: "hi" }, { type: "tool_use", id: "t", name: "read", input: {} }])).toBeUndefined();
+		expect(flattenParts([{ type: "thinking", thinking: "…" }])).toBeUndefined();
+	});
+});
+
+describe("targetsOllama", () => {
+	test("accepts the ollama providers and nothing else", () => {
+		expect(targetsOllama(ollamaCtx("ollama"))).toBe(true);
+		expect(targetsOllama(ollamaCtx("ollama-cloud"))).toBe(true);
+		expect(targetsOllama(foreignCtx())).toBe(false);
+		// No resolvable model: never ours to rewrite.
+		expect(targetsOllama({})).toBe(false);
+		expect(targetsOllama(undefined)).toBe(false);
+	});
+});
+
+describe("messages wire", () => {
+	test("part arrays are flattened to strings for ollama's chat schema", async () => {
+		await withEnv(STUB_ENV, async () => {
+			resetDriftForTests();
+			const pi = fakePi();
+			await ollamaCacheExtension(pi as never);
+			const handler = pi.hooks.get("before_provider_request");
+			const payload = {
+				model: "deepseek-v4.1-flash:1017",
+				messages: [
+					{ role: "system", content: "<purge-pro v=\"0.1.0\">frame</purge-pro>" },
+					{ role: "user", content: "hi" },
+					{
+						role: "user",
+						content: [{ type: "input_text", text: "<environment>\nCurrent working directory: /tmp/x\n</environment>" }],
+					},
+				],
+			};
+			handler?.({ payload }, ollamaCtx());
+			for (const message of payload.messages) expect(typeof message.content).toBe("string");
+			pi.hooks.get("session_shutdown")?.({}, {});
+		});
+	});
+
+	// A chat/completions message carries `content` as a plain string. The
+	// sanitation passes were written against the responses wire, where the view
+	// writes through a parts array; on a string they were silently no-ops.
+	test("string content is sanitized, not just read", async () => {
+		await withEnv(STUB_ENV, async () => {
+			resetDriftForTests();
+			const pi = fakePi();
+			await ollamaCacheExtension(pi as never);
+			const handler = pi.hooks.get("before_provider_request");
+			const payload = {
+				model: "qwen3-coder:30b",
+				messages: [
+					{ role: "system", content: "You are a coding agent.\nToday: 2026-11-26\ncwd: /tmp/x  \n" },
+					{
+						role: "user",
+						content: "<system-reminder>\nToday: 2026-11-26; current working directory: '/tmp/x'.\n</system-reminder>\nhello",
+					},
+				],
+			};
+			handler?.({ payload }, ollamaCtx());
+			// System: volatile lines dropped, tail whitespace trimmed.
+			expect(payload.messages[0].content).toBe("You are a coding agent.");
+			// The first real turn (not the system row) has its reminder stripped.
+			expect(payload.messages[1].content).toBe("hello");
+			// Whatever is appended stays a string: an input_text parts array is
+			// exactly the shape ollama answers 400 on.
+			const last = payload.messages[payload.messages.length - 1];
+			expect(typeof last.content).toBe("string");
+			expect(last.content.startsWith("<environment>")).toBe(true);
+			pi.hooks.get("session_shutdown")?.({}, {});
+		});
+	});
+});
+
+describe("provider isolation", () => {
+	// The hook fires for every provider. A foreign payload must come back
+	// byte-identical: no flattened tool parts, no injected <environment> turn.
+	test("another provider's payload is left untouched", async () => {
+		await withEnv(STUB_ENV, async () => {
+			resetDriftForTests();
+			const pi = fakePi();
+			await ollamaCacheExtension(pi as never);
+			const handler = pi.hooks.get("before_provider_request");
+			const payload = {
+				model: "deepseek-v4-1-flash-1017",
+				messages: [
+					{ role: "system", content: "sys\nToday: 2026-11-28\n" },
+					{ role: "user", content: "read the file" },
+					{
+						role: "assistant",
+						content: [{ type: "text", text: "ok" }, { type: "tool_use", id: "t1", name: "read", input: { path: "a.ts" } }],
+					},
+					{ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "export const x = 1;" }] },
+				],
+			};
+			const before = JSON.stringify(payload);
+			const result = handler?.({ payload }, foreignCtx());
+			expect(result).toBeUndefined();
+			expect(JSON.stringify(payload)).toBe(before);
+			pi.hooks.get("session_shutdown")?.({}, {});
+		});
+	});
+});
 
 describe("displayName", () => {
 	test("vibe-style human names", () => {
@@ -337,6 +459,16 @@ async function withEnv<T>(env: Record<string, string>, run: () => Promise<T>): P
 	}
 }
 
+/** Handler context for a request to a local ollama model. */
+function ollamaCtx(provider = "ollama"): Record<string, unknown> {
+	return { model: { provider, id: "qwen3-coder:30b" } };
+}
+
+/** Handler context for a request that belongs to some other provider. */
+function foreignCtx(): Record<string, unknown> {
+	return { model: { provider: "mistral-vibe", id: "deepseek-v4-1-flash-1017", api: "anthropic-messages" } };
+}
+
 const STUB_ENV = {
 	// A closed port: the startup probe fails fast and the test owns the tree.
 	OLLAMA_BASE_URL: "http://127.0.0.1:9",
@@ -374,7 +506,7 @@ describe("extension factory", () => {
 
 			const payload = firstPayload();
 			const original = payload;
-			const result = handler?.( { payload }, {}) as Record<string, unknown>;
+			const result = handler?.({ payload }, ollamaCtx()) as Record<string, unknown>;
 
 			// Returning the received object is the safe contract (no copy).
 			expect(result).toBe(original);
@@ -419,7 +551,7 @@ describe("extension factory", () => {
 			});
 
 			// First turn: the baseline.
-			handler?.({ payload: canonical() }, {});
+			handler?.({ payload: canonical() }, ollamaCtx());
 			expect(pi.warnings).toHaveLength(0);
 
 			// Second turn, real append: no warning.
@@ -432,13 +564,13 @@ describe("extension factory", () => {
 				role: "user",
 				content: [{ type: "text", text: "third" }],
 			});
-			handler?.({ payload: appended }, {});
+			handler?.({ payload: appended }, ollamaCtx());
 			expect(pi.warnings).toHaveLength(0);
 
 			// Third turn mutates the earlier user bytes: the prefix is no longer an append.
 			const drifted = canonical();
 			((drifted.input as Record<string, unknown>[])[0].content as Record<string, unknown>[])[0].text = "hello!";
-			handler?.({ payload: drifted }, {});
+			handler?.({ payload: drifted }, ollamaCtx());
 			expect(pi.warnings.some(message => /prefix changed without an append/.test(message))).toBe(true);
 			pi.hooks.get("session_shutdown")?.({}, {});
 		});
@@ -565,14 +697,39 @@ describe("provider registration", () => {
     await withEnv({ ...STUB_ENV, XDG_CACHE_HOME: cache }, async () => {
       const pi = fakePi();
       await ollamaCacheExtension(pi as never);
-      const config = pi.providers.find((provider) => provider.id === "ollama")?.config ?? {};
+      const config = pi.providers.find((provider) => provider.id === "ollama-cloud")?.config ?? {};
       const rows = (config.models ?? []) as { id: string; input?: string[] }[];
       expect(rows.find((model) => model.id === "llava:13b")?.input).toEqual(["text", "image"]);
       pi.hooks.get("session_shutdown")?.({}, {});
     });
   });
 
-  test("registers under the built-in local `ollama`, never `ollama-cloud`", async () => {
+  // The host expands 25 wire names into 62 catalog rows through a bundled map,
+  // so an override built from `/api/tags` would silently shrink the catalog
+  // (the earlier regression). The catalog must come from the host's own cache,
+  // and an unreadable cache must leave the provider ALONE rather than register
+  // an empty list, which would delete every hosted row.
+  test("an unreadable host catalog registers nothing for ollama-cloud", async () => {
+    const cache = `${STUB_ENV.XDG_CACHE_HOME}-nocat`;
+    mkdirSync(`${cache}/ollama-cache-pi`, { recursive: true });
+    writeFileSync(
+      `${cache}/ollama-cache-pi/models.json`,
+      JSON.stringify({
+        version: 1,
+        at: Date.now(),
+        models: [{ id: "qwen3-coder:30b", name: "Qwen3 Coder 30B (Ollama)", reasoning: false, input: ["text"], contextWindow: 65536, maxTokens: 32768 }],
+      }),
+    );
+    await withEnv({ ...STUB_ENV, XDG_CACHE_HOME: cache, OMP_CONFIG_DIR: `${cache}-absent` }, async () => {
+      const pi = fakePi();
+      await ollamaCacheExtension(pi as never);
+      // Local rows exist, so a naive merge would register them alone and the
+      // hosted catalog would vanish from the picker. Refuse instead.
+      expect(pi.providers).toHaveLength(0);
+      pi.hooks.get("session_shutdown")?.({}, {});
+    });
+  });
+  test("overrides `ollama-cloud` with local models merged in, keeping hosted rows", async () => {
     // An empty catalog registers nothing at all (the host's own `ollama` rows
     // stand), so seed the mirror the way a previous run would have.
     const cache = `${STUB_ENV.XDG_CACHE_HOME}/ollama-cache-pi`;
@@ -589,18 +746,16 @@ describe("provider registration", () => {
       const pi = fakePi();
       await ollamaCacheExtension(pi as never);
       const ids = pi.providers.map((provider) => provider.id);
-      // `ollama-cloud` is the hosted service: its catalog comes from
-      // https://ollama.com/api/tags and its credential from /login. Overriding
-      // that id replaced the cloud rows with local ones (2 instead of 57) and
-      // shadowed the account key, so the plugin must never touch it.
-      expect(ids).toContain("ollama");
-      expect(ids).not.toContain("ollama-cloud");
-      const config = pi.providers.find((provider) => provider.id === "ollama")?.config ?? {};
-      // Runtime registration demands a non-empty key, so a constant placeholder is
-      // sent — never the `ollama-cloud` /login credential, which belongs to the
-      // hosted service and must not be offered to localhost.
-      expect(config.apiKey).toBe("local");
-      expect(usableKey(config.apiKey as string)).toBeUndefined();
+      // One provider: the hosted catalog and the local server share
+      // `ollama-cloud`, so the picker has a single fully-populated list.
+      expect(ids).toEqual(["ollama-cloud"]);
+      const config = pi.providers.find((provider) => provider.id === "ollama-cloud")?.config ?? {};
+      const rows = (config.models ?? []) as { id: string; baseUrl?: string; name?: string }[];
+      expect(rows.map((row) => row.id)).toContain("qwen3-coder:30b");
+      // Local rows route to the local server; hosted rows keep the cloud base.
+      expect(rows.find((row) => row.id === "qwen3-coder:30b")?.baseUrl).toBe("http://127.0.0.1:9/v1");
+      // Names come from displayName(), not from the raw id.
+      expect(rows.find((row) => row.id === "qwen3-coder:30b")?.name).toBe("Qwen3 Coder 30B (Ollama)");
       pi.hooks.get("session_shutdown")?.({}, {});
     });
   });

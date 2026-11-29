@@ -183,3 +183,136 @@
   the source tree rather than a claim about the repo tip.
 - No source changed in this pass; `bun test` 27/27 and `tsc --noEmit` clean
   against the same tree.
+
+## 2026-11-29 — ollama-cloud 400: `Alias.content` is a Go string; the wire is the host's choice
+
+- **Symptom (purge-pro host, omp):** every `ollama-cloud` turn with the plugin
+  enabled died `HTTP 400 from https://ollama.com/api/chat` /
+  `json: cannot unmarshal array into Go struct field Alias.content of type string`.
+  mistral-vibe through the same plugin was fine — its daemon shim flattens the
+  body before the wire, so the failing shape never reached ollama.com.
+- **Cause:** the host emits turns that came from a messages-style client as
+  OpenAI-responses parts (`content:[{type:"input_text",text}]`).
+  `toPlainContent` only collapses the host's own `text`/`image` blocks; an
+  already-serialized `input_text` block falls through
+  `partitionVisionContent2`'s `block.type === "text"` filter and is sent
+  verbatim. `/api/chat` decodes `content` as a Go `string` → hard type error.
+- **Measured acceptance of `[{type:"input_text"}]` (2026-11-29, live key):**
+  `/api/chat` → 400 `cannot unmarshal array…`; `/v1/chat/completions` → 400
+  `invalid message format` (it takes `{type:"text"}` parts and plain strings,
+  **not** `input_text`); `/v1/responses` → **200** (its native part type).
+  Do not repeat the assumption "OpenAI wire tolerant, native wire strict".
+- **Fix shipped:** `flattenParts(content)` (exported) + a flatten pass at the
+  top of `before_provider_request`, before the reminder strip — so the strip
+  writes back into a string instead of a vanished block array. Text parts join
+  with `\n`, images become `[image: <url>]`. Strings and non-arrays pass
+  through, so the responses-wire path is untouched. `bun test` 29/29; the
+  captured 400 body flattened returns 200 with a real completion.
+- **The deeper finding:** the wire is not the plugin's decision.
+  `ollamaCloudModelManagerOptions2` builds `ollama-cloud` rows with
+  `api: "ollama-chat"` hard-coded; `OLLAMA_WIRE_API` only affects the **local**
+  `ollama` provider the plugin registers. So the hosted provider — the one with
+  the catalog and the `/login` key — always speaks `/api/chat`.
+- **Cost of that wire:** same 7.2k stable prefix, second request:
+  `/api/chat` reports `prompt_eval_cached_count: 0`;
+  `/v1/chat/completions` and `/v1/responses` both report `cached_tokens: 7168`.
+  The prompt *is* cached (latency drops, context is answered), the hosted
+  native endpoint just does not report it — so `usage.cacheRead` is 0 and the
+  plugin's meter reads "no reuse" on the provider where reuse is the point.
+  UNRESOLVED against the recorded 94.4% live session; re-measure before
+  quoting a hosted cache percentage.
+- **Recommendation:** wire `ollama-cloud` to `openai-responses` (not
+  completions — that still needs flattening). Full writeup, evidence and
+  reproduction: **`docs/wire-choice.md`**.
+- **Gotcha for any future patch in this repo:** the installed plugin is a
+  **symlink** to this checkout (`~/.omp/plugins/node_modules/ollama-cache-pi` →
+  `~/projects/ollama-cache-pi`), so edits take effect live — but they are also
+  uncommitted and lost by a reinstall.
+- **Gotcha:** `tsc --noEmit` is noise in this checkout (no `node_modules/`;
+  ~149 pre-existing unresolved-module/implicit-any errors). `bun test` is the
+  gate.
+
+## 2026-11-29 — provider override: one `ollama-cloud`, hosted + local merged
+
+User directive: the plugin must **override** the built-in `Ollama Cloud`
+provider, not add a second `ollama` provider with two local rows and no names.
+This reverses the 2026-11-27 rule ("never touch `ollama-cloud`"), so the reason
+that rule existed had to be re-solved rather than ignored.
+
+- **Why the old rule existed:** `applyExtension()` in omp's provider composer
+  **replaces** a provider's entire model list whenever an extension supplies
+  `models`. Overriding `ollama-cloud` with the handful of local rows deleted all
+  62 hosted rows — the "ollama.com lost my models" symptom.
+- **Why `/api/tags` cannot be the source:** the host expands the 25 wire names
+  from `ollama.com/api/tags` into **62** catalog rows through a bundled
+  reference map. A plugin that fetched `/api/tags` itself would silently shrink
+  the catalog to 25 + locals. Diff measured: 37 rows exist only in the host
+  (`gemma3:12b`, `glm-5`, `kimi-k2.5`, `qwen3-vl:235b`, …).
+- **The correct source is the host's own cache:**
+  `~/.omp/agent/models.db`, table `model_cache`, columns
+  `provider_id/materialization_policy/authoritative/updated_at/models`, with
+  `models` a JSON array of full model objects. Pick
+  `order by authoritative desc, updated_at desc limit 1`. This is exactly what
+  the picker would render, so the override becomes a rename + wire fix.
+- **Refuse to register a partial catalog.** If the cache is unreadable, register
+  nothing (the host's own rows stand) instead of local-rows-only, which would
+  recreate the exact regression. Guard is `if (hosted.length === 0) return;` and
+  it is covered by a test proven to fail when removed.
+- **Registration in the factory needs the raw `/login` key.** `pi` has no
+  `modelRegistry` (keys: `pi,extension,runtime,cwd,events,logger,typebox,
+  arktype,zod,flagValues,pendingProviderRegistrations`), the registry has 0 rows
+  at factory time, and `ctx.modelRegistry` is populated only from
+  `session_start` (6281 rows; cloud=62). Registering `apiKey: "local"` on
+  `ollama-cloud` **shadows the real credential** — measured `HTTP 401 from
+  https://ollama.com/api/chat`. So `storedCloudKey()` reads
+  `agent.db` → `auth_credentials` (provider `ollama-cloud`, `data.key`), with
+  `OLLAMA_CLOUD_KEY` first. Reading the DB is the price of overriding the
+  provider; `bun:sqlite` is available in the host runtime.
+- **Per-model wire routing works:** `buildCustomModelOverlay2` honors
+  `modelDef.api` and `modelDef.baseUrl`, so one provider serves
+  `openai-responses` for hosted rows and `<ollama>/v1` for local ones. Verified
+  live: hosted turn OK, local rows carry the local baseUrl.
+- **Force the hosted wire.** The host cache stores `api: "ollama-chat"` on every
+  hosted row, so copying the row silently kept the bad wire. `HOSTED_WIRE =
+  "openai-responses"` is stamped per row (this is the fix the earlier bank
+  called "upstream, not patchable" — it *is* patchable from an override).
+- **Force names from `displayName()`.** The host cache stores `name` equal to
+  the raw id for most rows (`beam`, `clef:27b`). Two ids can collapse to one
+  label (`deepseek-v4-flash` vs `:0731`), so colliding labels get ` · <id>`.
+  Result: 63 rows, 63 unique names.
+- **`before_provider_request` fires for EVERY provider** — this was live damage,
+  not theory. With no provider gate the hook flattened `tool_use`/`tool_result`
+  parts to `""`/`"hi"` and appended an `<environment>` user turn to
+  mistral-vibe conversations. Gate on `ctx.model.provider` (`ollama`,
+  `ollama-cloud`, `ollama-*`); no resolvable model → leave the payload alone.
+- **`flattenParts` must refuse unknown part types**, not stringify them away.
+  Returning `undefined` for any `tool_use`/`tool_result`/`thinking` list is what
+  makes it ollama-only by construction.
+- **String content needs a writer.** `contentView()` returned a no-op setter for
+  string content, so on a chat/completions wire `sanitizeText` ran, reported
+  "changed", and the write went nowhere. Pass a `write` callback that assigns
+  back to `message.content`. Same class of bug in the leading-turn scan: it read
+  `items[0]`, which is the **system** row on a chat wire, so the reminder strip
+  never ran — skip leading system rows.
+- **`omp models --json` omits `api`/`baseUrl`** (they live in the provider
+  config and matter at request time). Read the registered config, not the JSON
+  listing, when checking wire routing.
+- **Verification pattern that catches this class:** build the provider config
+  through the real default export with a stub `pi`, then assert on
+  `providers[0].cfg.models` — a live `omp models` call cannot show per-row api.
+
+## 2026-11-29 (sync) — README caught up; verification summary
+
+- **The README was stale in four places** and all four would have misled a fresh reader:
+  it still claimed registration under `ollama`, a constant `local` key, "registration never
+  touches `ollama-cloud`", and a 1.2 s cold-start probe gate. Rewritten to the merged
+  `ollama-cloud` design. This is the second time docs and code drifted apart in this repo
+  (the first time the README described the exact design that deleted the cloud catalog), so
+  a provider-id or startup change must land in the README in the same commit.
+- **Final gate:** `bun test` 34 pass / 0 fail. Live: `omp models` → `ollama-cloud (63)`,
+  63 unique labels; hosted turn `ollama-cloud/deepseek-v4.1-flash` answers on
+  `openai-responses` with the `/login` key. `tsc --noEmit` remains unusable without
+  `node_modules/` (pre-existing, not a regression).
+- **Not verified end-to-end:** the local half of the merged list still comes from the model
+  mirror, because no ollama server runs on this device. A real server is the one open
+  check: confirm local rows refresh past the mirror and route to `<OLLAMA_BASE_URL>/v1`.
