@@ -876,6 +876,8 @@ interface CloudInfo {
 	weekly?: { remainingPercent?: number; resetsAt?: string };
 	/** Rolling usage for the last 24 h. */
 	usage?: { requests?: number; usd?: number; input?: number; cached?: number; output?: number };
+	/** Top spenders in the window, costliest first. */
+	models?: Array<{ id: string; requests: number; usd: number }>;
 	/** Set when the account endpoint failed, so the report can say why. */
 	error?: string;
 }
@@ -917,6 +919,31 @@ export function readCloudInfo(balance: unknown, usage: unknown): CloudInfo {
 	// what they can spend right now, which is their sum.
 	const spendable = (out.plan?.balance ?? 0) + (purchased ?? 0);
 	if (out.plan?.balance !== undefined || purchased !== undefined) out.total = spendable;
+	// `group_by=model` splits every bucket into `groups`, each naming a model and
+	// its cost. Without it the report can only say "you spent $X" — the useful
+	// question is which model spent it, and one expensive reasoning model can
+	// dominate the bill while a cheap one serves most requests.
+	const buckets = Array.isArray(rec(usage)?.buckets) ? (rec(usage)?.buckets as unknown[]) : [];
+	const spend = new Map<string, { requests: number; usd: number }>();
+	for (const bucket of buckets) {
+		const groups = rec(bucket)?.groups;
+		if (!Array.isArray(groups)) continue;
+		for (const group of groups) {
+			const row = rec(group);
+			const id = typeof row?.model === "string" ? row.model : undefined;
+			if (!id) continue;
+			const previous = spend.get(id) ?? { requests: 0, usd: 0 };
+			spend.set(id, {
+				requests: previous.requests + (num(row?.request_count) ?? 0),
+				usd: previous.usd + (num(row?.usage_usd) ?? 0),
+			});
+		}
+	}
+	if (spend.size > 0) {
+		out.models = [...spend.entries()]
+			.map(([id, value]) => ({ id, requests: value.requests, usd: value.usd }))
+			.sort((a, b) => b.usd - a.usd);
+	}
 	const totals = rec(rec(usage)?.totals);
 	if (totals) {
 		out.usage = {
@@ -971,7 +998,7 @@ export async function cloudInfo(key: string | undefined): Promise<CloudInfo> {
 		}
 		return { ok: undefined };
 	};
-	const [balance, usage] = await Promise.all([read("/api/balance"), read("/api/usage?range=24h")]);
+	const [balance, usage] = await Promise.all([read("/api/balance"), read("/api/usage?range=24h&group_by=model")]);
 	const info = readCloudInfo(balance.ok, usage.ok);
 	if (balance.ok === undefined && usage.ok === undefined) {
 		if (balance.status === 429 || usage.status === 429) {
@@ -1096,6 +1123,15 @@ export function formatUsage(
 			if (u.output !== undefined) bits.push(`${fmtCount(u.output)} out`);
 			if (u.cached !== undefined && u.input) bits.push(`${Math.round((100 * u.cached) / u.input)}% cached`);
 			lines.push(`account: 24h ${bits.join(" · ")}`);
+		}
+		// Cost is usually concentrated, so name the spenders rather than the tail.
+		for (const model of (cloud.models ?? []).slice(0, 3)) {
+			if (model.usd <= 0) continue;
+			const share = cloud.usage?.usd ? Math.round((100 * model.usd) / cloud.usage.usd) : undefined;
+			lines.push(
+				`account: spend ${model.id} · $${model.usd.toFixed(2)} · ${fmtCount(model.requests)} req` +
+					(share !== undefined ? ` · ${share}%` : ""),
+			);
 		}
 		if (cloud.error) lines.push(`account: ${cloud.error}`);
 	} else if (!extra.hasKey) {
