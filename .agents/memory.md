@@ -316,3 +316,53 @@ that rule existed had to be re-solved rather than ignored.
 - **Not verified end-to-end:** the local half of the merged list still comes from the model
   mirror, because no ollama server runs on this device. A real server is the one open
   check: confirm local rows refresh past the mirror and route to `<OLLAMA_BASE_URL>/v1`.
+
+## 2026-11-29 (2) — two recorded claims were wrong; both corrected and tested
+
+Live checks (not the suite) overturned two things committed an hour earlier.
+
+- **A registered `api` does NOT move the hosted wire.** omp's
+  `ollamaCloudModelManagerOptions2` hard-codes `api: "ollama-chat"` on every
+  hosted row, and registering the same provider with `api: "openai-responses"`
+  (per provider, per model, or as `openai-completions` to prove it was not a
+  name typo) changed nothing: `ctx.model.api` stayed `ollama-chat` and the
+  request went to `https://ollama.com/api/chat`. So the earlier "the override
+  can fix the hosted wire — the old 'upstream, not patchable' conclusion was
+  wrong" entry was itself wrong. `HOSTED_WIRE` now states `ollama-chat` so the
+  declared rows and the real requests agree, and `docs/wire-choice.md` keeps
+  the evidence for the wire that *would* be better.
+  - Diagnostic that settles this class of question in one run: log
+    `ctx.model.api` + `ctx.model.baseUrl` from inside `before_provider_request`.
+    `omp models --json` omits both, so it cannot answer it.
+- **The credential is captured at factory time, and `/login` does not update
+  it.** `/login` inserts a NEW `auth_credentials` row (and bumps `updated_at`);
+  it does not replace one. Consequences found and fixed:
+  - the query was `... where provider='ollama-cloud' limit 1`, i.e. whichever
+    row SQLite visited first. Two valid rows existed here (ids 17 and 23) and
+    the plugin could send the older one. Now:
+    `and (disabled_cause is null or disabled_cause='') and credential_type='api_key'`
+    `order by updated_at desc, id desc limit 1`.
+  - the key became part of the registration signature and `session_start`
+    re-registers, so a `/login` after startup takes effect without restarting
+    omp. Regression test proven to fail when the key is dropped from the
+    signature.
+- **The plugin's key really is the one sent** — `OLLAMA_CLOUD_KEY=bogus` gives
+  `HTTP 401 from https://ollama.com/api/chat`. That is the test to use before
+  claiming the account path works.
+- **`OMP_CONFIG_DIR` is NOT an omp variable** (it appears nowhere in the omp
+  binary). It is only this plugin's own test seam, so a "no-credential profile"
+  built by pointing `OMP_CONFIG_DIR` at a stripped `agent.db` tests the
+  plugin's reader and nothing about omp's auth.
+- **`omp plugin install github:...` can serve a cached tarball.** Right after a
+  push it installed the PREVIOUS commit (verified with `rg -c 'wire local'` and
+  `diff` against HEAD). Re-running the same install minutes later fetched the
+  new one. Always diff the installed `extensions/` file against the repo HEAD
+  after installing; a version string proves nothing while the package version
+  is unchanged.
+- **Cache measurement (the question that started this):** a 3-turn hosted
+  session (`--session-dir`, `-c` between turns) reported
+  `input/cacheRead` = `6489/10112`, `101/16512`, `113/16512` — reproduced
+  twice. So prefix reuse works on the hosted wire even though it stays
+  `ollama-chat`, because the request path does not depend on the api stamp.
+  First-turn numbers vary run to run (the host's own prompt assembly), so
+  compare turns 2..n, not turn 1 against the mean.

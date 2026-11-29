@@ -21,10 +21,14 @@ Behaviour as implemented:
   `Gemma3 27B (Ollama)`), with a colliding label falling back to
   `<name> · <id>` so the picker never shows duplicates. Previously the plugin
   registered a second, half-populated `ollama` provider.
-- Hosted rows carry `api: "openai-responses"` (`HOSTED_WIRE`) and
+- Hosted rows carry `api: "ollama-chat"` (`HOSTED_WIRE`) and
   `baseUrl: https://ollama.com`; local rows override with
-  `baseUrl: <ollama>/v1`. Per-model `api`/`baseUrl` is honored by the host
-  (`buildCustomModelOverlay2`), so one provider serves both wires.
+  `api: wireApi()` (default `openai-responses`) and `baseUrl: <ollama>/v1`.
+  **The hosted api is the host's, not ours:** omp hard-codes `ollama-chat` in
+  `ollamaCloudModelManagerOptions2` and a registered `api` does not override it
+  (measured — a row registered as `openai-responses` still requested
+  `/api/chat`). Per-model `baseUrl` IS honored, which is what routes local rows
+  to the local server. `HOSTED_WIRE` therefore states the truth.
 - `readHostCatalog()` (exported) reads omp's own `models.db`
   (`OMP_CONFIG_DIR` or `~/.omp/agent`, table `model_cache`, newest
   `authoritative` row for `ollama-cloud`). It must not probe `/api/tags`: the
@@ -33,10 +37,13 @@ Behaviour as implemented:
   registers nothing and leaves the host's rows alone, rather than replacing 62
   hosted rows with the local handful (that was the 2026-11-27 regression).
 - `storedCloudKey()` (exported) reads the `/login` credential from
-  `agent.db` (`auth_credentials`, provider `ollama-cloud`, `data.key`), with
-  `OLLAMA_CLOUD_KEY` as the scripted override. Required because registration
-  happens in the extension factory, before any model context exists; a
-  placeholder there shadows the real key (measured 401).
+  `agent.db` (`auth_credentials`, provider `ollama-cloud`, newest
+  `updated_at`/`id` among enabled `api_key` rows), with `OLLAMA_CLOUD_KEY` as
+  the scripted override. Required because registration happens in the extension
+  factory, before any model context exists; a placeholder there shadows the
+  real key (measured 401). The key is part of the registration signature and
+  `session_start` re-registers, so a `/login` after startup takes effect
+  without a restart.
 - `before_provider_request` **first** gates on the request's provider
   (`targetsOllama(ctx)`): the hook fires for every provider, and rewriting a
   foreign payload flattens its tool parts and injects an `<environment>` turn.
@@ -82,9 +89,15 @@ Behaviour as implemented:
   provider) + `ollama-cloud (63)` = 62 hosted + 1 local row, **63 unique
   names**; zero duplicate labels after the `· <id>` fallback.
 - Live hosted turn through the override: `omp -p --model
-  ollama-cloud/deepseek-v4.1-flash 'reply with exactly: HOSTED-OK'` → OK on
-  `openai-responses` with the real `/login` key (a placeholder key gave
-  `HTTP 401` in the earlier attempt).
+  ollama-cloud/deepseek-v4.1-flash 'reply with exactly: HOSTED-OK'` → OK. The
+  wire is `ollama-chat` (the host pins it), whatever a row declares.
+- The plugin's key is the one actually sent: `OLLAMA_CLOUD_KEY=bogus` →
+  `HTTP 401 from https://ollama.com/api/chat`.
+- **Cache reuse, measured:** a 3-turn hosted session (`--session-dir` + `-c`)
+  reported `input/cacheRead` = `6489/10112`, `101/16512`, `113/16512`,
+  reproduced twice. Turn 1 varies; turns 2..n hold 16512 cached tokens.
+- `/ollama-usage` renders the live account block (plan/credits/24h) and now
+  names both wires: `wire local openai-responses · hosted ollama-chat`.
 - `tsc --noEmit` is **not** a usable gate in this checkout: the repo has no
   `node_modules/` (deps come from the host install), so it reports
   pre-existing unresolved-module / implicit-any errors. Run it only against a
@@ -99,12 +112,13 @@ Behaviour as implemented:
 None.
 
 ## Next actions
-- **Re-measure the hosted cache counter.** The historic 94.4% session came
-  through the host's `ollama-chat` parser (`prompt_eval_cached_count`), yet
-  direct `curl` to `/api/chat` returns 0 on a reused 7.2k prefix while both
-  `/v1/*` wires report `cached_tokens: 7168`. The override now routes hosted
-  rows to `/v1/responses`, so a fresh multi-turn session is the clean
-  measurement. See `docs/wire-choice.md` §Failure 2.
+- **Hosted cache counter: measured and closed.** Multi-turn sessions report
+  `cacheRead` 16512 on turns 2..n, so reuse is visible through the host's
+  `ollama-chat` parser. The older `curl`/`prompt_eval_cached_count: 0` result
+  stands as a property of the raw endpoint, not of the plugin path
+  (`docs/wire-choice.md` §Failure 2 keeps the evidence).
+- Hosted rows cannot be moved to `/v1/responses` from here: the host pins
+  `ollama-chat`. Would need an upstream omp change.
 - No real ollama server runs on this device; local rows come from the mirror
   and every E2E used a stub. With a server up: confirm the merged local rows
   refresh past the mirror.
@@ -114,4 +128,6 @@ None.
   (`rm ~/.omp/plugins/node_modules/ollama-cache-pi`, then
   `omp plugin install .`) — `omp plugin uninstall` reports "not installed" for
   a linked local package.
-- This pass is uncommitted: `extensions/`, `test/`, `docs/`, `.agents/`.
+- Installed as a real copy from GitHub, so a code change needs a reinstall.
+  `omp plugin install github:...` can serve a stale tarball right after a push —
+  always `diff` the installed `extensions/` against HEAD.

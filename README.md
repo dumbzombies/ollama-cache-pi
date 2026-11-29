@@ -96,8 +96,11 @@ through a bundled map, so a plugin-side probe would silently shrink your list. I
 cannot be read, the plugin registers **nothing** and leaves the host's rows untouched rather
 than replacing them with the local handful.
 
-Hosted rows are served on `openai-responses`, not `/api/chat`: the native wire 400s on
-message part arrays and reports no cached tokens. See `docs/wire-choice.md`.
+Hosted rows stay on the host's `/api/chat` wire: omp pins that wire for every
+`ollama-cloud` model and a registered `api` does not override it (verified — a row
+declared `openai-responses` still requested `/api/chat`). Local rows use
+`OLLAMA_WIRE_API` (default `openai-responses`). `/api/chat` rejects message part arrays,
+so the plugin flattens content to a string before it is sent; see `docs/wire-choice.md`.
 
 ## How it runs
 
