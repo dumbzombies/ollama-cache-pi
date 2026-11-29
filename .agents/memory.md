@@ -398,3 +398,44 @@ Live checks (not the suite) overturned two things committed an hour earlier.
 - **Cached-tarball symptom to recognize:** `/ollama-usage` shows old text that
   the repo no longer contains (e.g. a wire line you just changed). That is the
   installed copy being behind HEAD, not a plugin bug.
+
+## 2026-11-29 (3) — A/B: the plugin does NOT improve hosted cache hits
+
+Direct question from the user ("does it properly extend speed / reduce cost for
+`ollama-cloud`?"), so it was measured instead of asserted.
+
+**Method:** 4 sessions per arm, 3 turns each (`--session-dir` + `-c`),
+`ollama-cloud/deepseek-v4.1-flash`, summing `usage.input` and `usage.cacheRead`
+from the session JSONL. Plugin toggled with `omp plugin enable/disable`.
+
+| arm | input | cached | runs fully cached |
+|---|---|---|---|
+| plugin ON | 1188 | 198144 | 4/4 |
+| plugin OFF | 1116 | 198144 | 4/4 |
+
+**Identical.** Within a session omp already sends a byte-stable prefix, so the
+plugin's canonicalization has nothing left to fix, and ollama.com caches it
+either way. Tool-using turns also work and stay cached with the plugin
+disabled, and no `http-400-requests` entries appear in either arm.
+
+**Corollary about the 400s this plugin "fixed":** they are dated 2026-11-26/28
+and no longer reproduce with the current omp either way. The most likely
+reading is that the plugin itself CAUSED them — it pushed
+`[{type:"input_text"}]` parts into a `messages` body that ollama decodes as a Go
+string (`Alias.content`). The flatten/string fixes removed self-inflicted
+breakage, not a pre-existing service bug. Do not credit them as a win.
+
+**What the plugin actually delivers, verified:**
+- 62 hosted rows render with human names instead of raw ids, plus the local
+  models merged in — real, visible, no equivalent without the plugin.
+- `/ollama-usage` adds the account block (`/api/balance` + `/api/usage?range=24h`),
+  local server state, and cache/latency stats omp does not show.
+- Prefix drift CAN break the cache across processes/date rollover (a new day or
+  cwd is a new prefix); the plugin pins system text and sorts tools so the head
+  is stable. Proven in isolation (`prefix stable across date+cwd change: true`),
+  just not observable in the single-machine A/B above.
+- Cost/speed on hosted: **no measurable change.**
+
+**Implication for docs and the README:** do not claim cache or cost savings for
+`ollama-cloud`. The honest pitch is named models + one merged list + usage
+reporting, with cache stability as insurance that is hard to demonstrate.

@@ -89,9 +89,14 @@ Commits this session:
 - Live hosted turn: `omp -p --model ollama-cloud/deepseek-v4.1-flash ...` → OK.
 - The plugin's key is the one sent: `OLLAMA_CLOUD_KEY=bogus` → `HTTP 401 from
   https://ollama.com/api/chat`.
-- **Cache reuse:** 3-turn hosted session (`--session-dir` + `-c`) gave
-  `input/cacheRead` = `6489/10112`, `101/16512`, `113/16512`, reproduced twice.
-  Compare turns 2..n; turn 1 varies with the host's prompt assembly.
+- **Cache reuse happens but the plugin does not cause it.** A/B, 4 sessions ×
+  3 turns per arm: plugin ON `input=1188 cached=198144`, plugin OFF
+  `input=1116 cached=198144` — identical, 4/4 fully cached both ways. Tool
+  turns work and stay cached with the plugin disabled, and no 400s appear in
+  either arm. The plugin's real, demonstrated value is named/merged models and
+  `/ollama-usage`; its cache work is insurance against cross-process prefix
+  drift (date rollover, cwd change, tool order), proven in isolation but not
+  observable in the single-machine A/B.
 - `/ollama-usage` live: account block with plan/credits/24h
   (`1222 req · $1.4433 · 121M in · 96% cached`) and
   `wire local openai-responses · hosted ollama-chat`.

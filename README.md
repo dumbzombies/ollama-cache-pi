@@ -10,9 +10,13 @@ memoizes responses, dedupes requests or wraps `fetch`. It only stabilizes the by
 already sends, merges the local ollama models into the built-in **Ollama Cloud**
 provider under human names, and reports usage.
 
-Measured on a live session (`ollama-cloud/deepseek-v4.1-flash:1017`, 49 turns, 2.3M prompt
-tokens): 94.4% of prompt tokens came from cache, $0.0547 spent against $0.3745 for the same
-traffic with a cold prefix every turn.
+A live session (`ollama-cloud/deepseek-v4.1-flash`, 49 turns, 2.3M prompt tokens) ran at
+94.4% cached prompt tokens. Note that omp already sends a byte-stable prefix within a
+session, so an A/B on one machine shows **no difference with the plugin on or off** (4
+sessions x 3 turns per arm, 198144 cached tokens both ways). The stability work pays off
+when the head would otherwise change under the cache — a date rollover, a different working
+directory, or a differently ordered tool list — which is a cross-session effect this plugin
+pins down and an in-session A/B cannot show.
 
 Works with `omp` and `pi`. Sibling repos: [ollama-cache-opencode](https://github.com/dumbzombies/ollama-cache-opencode)
 (loopback proxy for opencode) and [ollama-cache-hermes](https://github.com/dumbzombies/ollama-cache-hermes)
