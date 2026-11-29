@@ -366,3 +366,35 @@ Live checks (not the suite) overturned two things committed an hour earlier.
   `ollama-chat`, because the request path does not depend on the api stamp.
   First-turn numbers vary run to run (the host's own prompt assembly), so
   compare turns 2..n, not turn 1 against the mean.
+
+## 2026-11-29 (sync) — distribution: installed as a real copy, and how to reinstall
+
+- **The three installs differ, and that changes the workflow.**
+  - pi/omp: installed from GitHub as a **real directory** in
+    `~/.omp/plugins/node_modules/ollama-cache-pi` (previously a symlink into the
+    dev checkout). A local edit no longer takes effect until reinstalled.
+  - `omp plugin uninstall ollama-cache-pi` works for the copy. It reported
+    "not installed" for the symlinked local package, which is why the bank
+    previously said to `rm` the link by hand.
+- **Reinstall sequence** (verified twice this session):
+  `rm -rf ~/.omp/plugins/node_modules/ollama-cache-pi && omp plugin install
+  github:dumbzombies/ollama-cache-pi`, then
+  `diff -q <installed>/extensions/ollama-cache.ts
+  ~/projects/ollama-cache-pi/extensions/ollama-cache.ts`.
+  The `diff` is the gate, not the printed version: the package version stayed
+  `0.6.0` across four commits, so `✔ Installed ollama-cache-pi@0.6.0` proves
+  nothing about which commit landed.
+- **The install can serve a stale tarball.** Immediately after a push, install
+  fetched the *previous* commit (caught by the `diff`); re-running the same
+  command minutes later fetched the new one. Treat "install succeeded" and
+  "installed the code I just pushed" as separate claims.
+- **Two separate install roots exist and must not be confused.** The pi/omp
+  plugin lives in `~/.omp/plugins/node_modules/`; the sibling ports live in
+  `~/.config/opencode` and the hermes Docker image. Editing this repo changes
+  neither of the ports.
+- **`omp plugin doctor` is the cheap health gate** (10 ok / 0 warnings /
+  0 errors here) and it exercises the extension's load path, so run it right
+  after every reinstall alongside the `diff`.
+- **Cached-tarball symptom to recognize:** `/ollama-usage` shows old text that
+  the repo no longer contains (e.g. a wire line you just changed). That is the
+  installed copy being behind HEAD, not a plugin bug.
