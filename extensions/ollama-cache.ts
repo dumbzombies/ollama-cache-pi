@@ -1124,7 +1124,10 @@ export function formatUsage(
 	}
 	if (stats0.cost > 0) lines.push(`cost $${stats0.cost.toFixed(4)}`);
 	if (extra.session) lines.push(`session ${extra.session}`);
-	lines.push(`plugin ollama-cache ${VERSION} · wire ${wireApi()}`);
+	// Both wires in one line: the hosted rows are pinned to `ollama-chat` by the
+	// host, the local rows use wireApi(). Reporting only the latter implied the
+	// hosted traffic went there too.
+	lines.push(`plugin ollama-cache ${VERSION} · wire local ${wireApi()} · hosted ${HOSTED_WIRE}`);
 	if (stats0.requests === 0 && prompt === 0) lines.push("no requests yet this session — chat once, then run this again");
 	return lines.join("\n");
 }
