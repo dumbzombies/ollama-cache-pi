@@ -123,9 +123,17 @@ export function storedCloudKey(): string | undefined {
 		const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
 		const configDir = process.env.OMP_CONFIG_DIR?.trim() || join(homedir(), ".omp", "agent");
 		db = new Database(join(configDir, "agent.db"), { readonly: true });
-		const row = db.query("select data from auth_credentials where provider = 'ollama-cloud' limit 1").get() as
-			| { data?: string }
-			| null;
+		// The newest usable credential, not an arbitrary row: `/login` appends a
+		// new row instead of replacing one, so `limit 1` returned whichever row
+		// SQLite happened to visit first and could send a stale (revoked) key.
+		// A disabled row is skipped for the same reason.
+		const row = db
+			.query(
+				"select data from auth_credentials where provider = 'ollama-cloud' " +
+					"and (disabled_cause is null or disabled_cause = '') " +
+					"and credential_type = 'api_key' order by updated_at desc, id desc limit 1",
+			)
+			.get() as { data?: string } | null;
 		if (!row?.data) return undefined;
 		const parsed: unknown = JSON.parse(row.data);
 		return usableKey(rec(parsed)?.key);
@@ -531,15 +539,16 @@ export function toProviderModel(model: OllamaModel) {
 }
 
 /**
- * Wire the hosted catalog is served on.
+ * Wire the hosted catalog is served on — and it is NOT this plugin's choice.
  *
- * `/api/chat` (`ollama-chat`) decodes `messages[].content` as a Go string, so
- * part arrays 400 (`cannot unmarshal array into Go struct field Alias.content`)
- * and it reports `prompt_eval_cached_count: 0` even on a fully reused prefix.
- * `openai-responses` accepts the parts and reports `cached_tokens`; measured on
- * a stable 7.2k prefix. See docs/wire-choice.md.
+ * omp's `ollamaCloudModelManagerOptions2` hard-codes `api: "ollama-chat"` for
+ * every hosted row, and a registered `api` does not override it: a live request
+ * for a row registered as `openai-responses` still went to
+ * `https://ollama.com/api/chat` (measured via the active model in
+ * `before_provider_request`). Declaring the truth keeps the rows and the
+ * request in agreement; `docs/wire-choice.md` records the consequence.
  */
-const HOSTED_WIRE = "openai-responses";
+const HOSTED_WIRE = "ollama-chat";
 
 /** Host catalog location: omp's own model cache, read-only. */
 function hostCachePath(): string {
@@ -1260,18 +1269,21 @@ export default async function ollamaCacheExtension(pi: ExtensionAPI): Promise<vo
 		for (const model of hosted) {
 			if ((seen.get(model.name) ?? 0) > 1) model.name = `${model.name} · ${model.id}`;
 		}
-		const signature = [...hosted, ...local]
-			.map(m => `${m.id}|${m.name}|${m.api}|${m.contextWindow}|${m.reasoning}|${m.input.length}`)
-			.join("\n");
-		if (signature === registered) return;
 		const apiKey = storedCloudKey();
+		// The credential is part of the signature: `/login` replaces it, and the
+		// registered provider would otherwise keep sending the key captured at
+		// startup (a revoked key then 401s until the process restarts).
+		const signature = [
+			apiKey ? apiKey.slice(-8) : "no-key",
+			...[...hosted, ...local].map(m => `${m.id}|${m.name}|${m.api}|${m.contextWindow}|${m.reasoning}|${m.input.length}`),
+		].join("\n");
+		if (signature === registered) return;
 		try {
 			pi.registerProvider("ollama-cloud", {
 				name: "Ollama Cloud",
-				// Provider-level defaults for rows that do not carry their own api:
-				// the hosted wire is openai-responses because `/api/chat` neither
-				// reports `prompt_eval_cached_count` nor accepts parts arrays (see
-				// docs/wire-choice.md); local rows override with their own baseUrl.
+				// Provider-level default for rows that carry no api of their own.
+				// Local rows override both fields (their `api` and `<ollama>/v1`);
+				// the hosted `api` is the host's, not ours — see HOSTED_WIRE.
 				baseUrl: cloudBase(),
 				api: HOSTED_WIRE as never,
 				compat: { supportsStore: false } as never,
@@ -1301,7 +1313,11 @@ export default async function ollamaCacheExtension(pi: ExtensionAPI): Promise<vo
 		resetDrift();
 		stats = emptyStats();
 	};
-	pi.on("session_start", onReset);
+	pi.on("session_start", async () => {
+		onReset();
+		// Pick up a credential added or replaced by `/login` in this process.
+		await registerAll();
+	});
 	pi.on("session_switch", onReset);
 	pi.on("session_branch", resetDrift);
 	pi.on("session_tree", resetDrift);

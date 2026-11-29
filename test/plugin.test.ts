@@ -1,5 +1,6 @@
 /// <reference types="bun-types/test-globals" />
 import { mkdirSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import ollamaCacheExtension, { cloudInfo, displayName, firstDiffOffset, formatUsage, readCloudInfo, probeSignalsForTests, resetCloudCacheForTests, resetDriftForTests, sanitizeText, flattenParts, usableKey, toProviderModel, wireCompat, targetsOllama } from "../extensions/ollama-cache.js";
 
 describe("flattenParts", () => {
@@ -709,6 +710,42 @@ describe("provider registration", () => {
   // (the earlier regression). The catalog must come from the host's own cache,
   // and an unreadable cache must leave the provider ALONE rather than register
   // an empty list, which would delete every hosted row.
+  // `/login` appends a credential row and updates an existing one; a key read
+  // once at startup keeps sending the old value, so a revoked key 401s until
+  // the process exits. The credential must be part of what triggers a
+  // re-registration, and session_start must re-run registration.
+  test("a replaced credential re-registers the provider", async () => {
+    const dir = `${STUB_ENV.XDG_CACHE_HOME}-cred`;
+    mkdirSync(dir, { recursive: true });
+    const db = new Database(`${dir}/agent.db`);
+    db.run("create table auth_credentials (id integer primary key, provider text, credential_type text, data text, disabled_cause text, updated_at integer)");
+    db.run("insert into auth_credentials (provider, credential_type, data, updated_at) values ('ollama-cloud','api_key',?,1)", [
+      JSON.stringify({ key: "first-key-aaaa" }),
+    ]);
+    // A real catalog is required or the plugin refuses to register at all.
+    mkdirSync(dir, { recursive: true });
+    const mdb = new Database(`${dir}/models.db`);
+    mdb.run("create table model_cache (provider_id text, materialization_policy text, updated_at integer, authoritative integer, models text)");
+    mdb.run("insert into model_cache values ('ollama-cloud','',1,1,?)", [JSON.stringify([{ id: "beam", name: "beam", reasoning: true, input: ["text"], contextWindow: 1000, maxTokens: 100, api: "ollama-chat", baseUrl: "https://ollama.com" }])]);
+    mdb.close();
+
+    await withEnv({ ...STUB_ENV, OMP_CONFIG_DIR: dir }, async () => {
+      const pi = fakePi();
+      await ollamaCacheExtension(pi as never);
+      const first = pi.providers[0]?.config.apiKey;
+      expect(first).toBe("first-key-aaaa");
+
+      // `/login` again: a newer row replaces the credential on disk.
+      db.run("insert into auth_credentials (provider, credential_type, data, updated_at) values ('ollama-cloud','api_key',?,2)", [
+        JSON.stringify({ key: "second-key-bbbb" }),
+      ]);
+      await pi.hooks.get("session_start")?.({}, {});
+      expect(pi.providers[pi.providers.length - 1]?.config.apiKey).toBe("second-key-bbbb");
+      pi.hooks.get("session_shutdown")?.({}, {});
+    });
+    db.close();
+  });
+
   test("an unreadable host catalog registers nothing for ollama-cloud", async () => {
     const cache = `${STUB_ENV.XDG_CACHE_HOME}-nocat`;
     mkdirSync(`${cache}/ollama-cache-pi`, { recursive: true });
