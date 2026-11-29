@@ -439,3 +439,75 @@ breakage, not a pre-existing service bug. Do not credit them as a win.
 **Implication for docs and the README:** do not claim cache or cost savings for
 `ollama-cloud`. The honest pitch is named models + one merged list + usage
 reporting, with cache stability as insurance that is hard to demonstrate.
+
+## 2026-11-29 (4) — what ollama's endpoints actually offer for cost/perf
+
+Probed the live API with a real key to answer "can we save money via an
+endpoint?". Findings, with the numbers that justify them.
+
+**Endpoint surface (authenticated):**
+- `200` — `api/version` (reports `0.0.0`, useless), `api/tags`, `api/balance`,
+  `api/usage`, `v1/models`.
+- `200` on `/v1/responses` and `/v1/chat/completions`.
+- `401` — `api/ps` (no server-side "loaded models" for the hosted service).
+- `404` — `api/pricing`, `v1/pricing`, `api/plans`, `api/subscription`,
+  `api/credits`, `api/entitlements`. **There is no pricing endpoint**, so
+  per-model rates have to be derived from `usage_usd` ÷ tokens.
+- `api/usage` accepts `range=24h|7d|30d` (30d silently equals 7d — the account
+  history starts there), `scope=self|team`, and **`group_by=model`**, which adds
+  a `groups[]` array to every bucket with `model`, `request_count`, `usage_usd`
+  and token counts. `granularity` is rejected (it is derived from `range`).
+- `v1/models` returns only 25 ids with no metadata — reaffirms that the 62-row
+  catalog must come from omp's own cache, not this endpoint.
+
+**`store` is a no-op.** `POST /v1/responses` with `store: true` returns
+`"store": false` in the response body, so there is no server-side conversation
+state / `previous_response_id` to exploit. Every turn must resend history.
+
+**Cache reporting is endpoint-dependent, and `/api/chat` wins.** Same 4031-token
+prompt sent to both:
+- `/api/chat` → `prompt_eval_cached_count: 3968`
+- `/v1/chat/completions` → `usage.prompt_tokens_details.cached_tokens: 3968`
+Both report it, but only after the prefix is warm; a cold first call reports 0
+on either. An earlier note in this bank said `/api/chat` reports 0 — that was a
+cold-cache artifact, corrected here.
+
+**Derived rates** (least squares over hourly/daily buckets, 3 unknowns:
+uncached-in, cached-in, out, in $/M tokens):
+- `deepseek-v4.1-flash:1017` — uncached $0.067-0.150/M, cached $0.003/M,
+  output $0.61-1.07/M → **cached input is ~96-98% cheaper than uncached.**
+- `beam` — $0.126/M, $0.015/M, $0.40/M → 88% cheaper.
+- `mimo-v2.6-flash` — 98%; `gpt-oss:120b` — 90%; `glm-5.3-flash` — 80%.
+So the cache already delivers most of the available saving, and the 24h account
+is at 96-97.5% cached. Moving the hit rate to 99.5% would save ~40% in a
+low-output window and ~10% over 7 days — real but small, and omp already gets
+the cache without this plugin's help (see the A/B entry above).
+
+**The actual cost driver is output tokens from reasoning models.**
+7-day spend by model: `glm-5.3` $12.75 of $22.10 (58%) for only 222 requests at
+$0.057 each; `glm-5.3-flash` $4.33 over 1307 requests; the rest is noise.
+`glm-5.3` emits ~207 output tokens and ~500 thinking characters for a "2+2"
+question.
+
+**`think` is the lever, and it is undocumented behavior worth remembering:**
+on `/api/chat`, `"think": false` collapses output on every reasoning model
+tested — `glm-5.3` 131→8 tokens, `kimi-k3.1-pro` 68→8, `glm-5.3-flash` 98→8,
+`deepseek-v4.1-flash` 34→9 — and `message.thinking` goes to 0.
+Passing `think` as an effort STRING is mostly binary, not graded:
+`"think":"low"` and `"think":"high"` both DISABLE thinking (out≈10),
+`"think":"medium"` and `"think":"max"` ENABLE it (out≈124-149). Verified across
+repeats. `reasoning_effort` is ignored entirely.
+- omp never sends a `think` field (no occurrence in the binary), so hosted
+  reasoning models always think at their default. A plugin could inject
+  `think: false` for cheap turns, but that is a behavior change for the user,
+  not a cache fix, so it was NOT implemented.
+
+**Implemented instead (real, verified):** `/ollama-usage` now requests
+`group_by=model` and lists the three costliest models with request counts and
+share of spend. Live output:
+`account: spend deepseek-v4.1-flash:1017 · $0.94 · 805 req · 64%` etc.
+This is the one endpoint capability the plugin was leaving unused.
+
+**Rejected:** `api/ps` for hosted (401), pricing endpoint (absent),
+`store`/`previous_response_id` (ignored), team scope (works but this account is
+self-only), 30d range (clamped to 7d).

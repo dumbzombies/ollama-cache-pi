@@ -63,6 +63,8 @@ Commits this session:
   Diagnostic only.
 - Local discovery: `/api/tags` + `/api/show`, 5-min cache, 6 concurrent, mirrored
   to `${XDG_CACHE_HOME:-~/.cache}/ollama-cache-pi/models.json`.
+- `readCloudInfo()` also parses `groups[]` from `usage?group_by=model` into
+  `models[]` (id, requests, usd), sorted by spend; the report prints the top 3.
 - `/ollama-usage`: server/loaded models, request/turn counters, cache-hit rate,
   latency, session id, cloud account block (`/api/balance` +
   `/api/usage?range=24h`, 60 s cache, ≤3 retries honoring `Retry-After` ≤5 s,
@@ -98,7 +100,9 @@ Commits this session:
   drift (date rollover, cwd change, tool order), proven in isolation but not
   observable in the single-machine A/B.
 - `/ollama-usage` live: account block with plan/credits/24h
-  (`1222 req · $1.4433 · 121M in · 96% cached`) and
+  (`1306 req · $1.4662 · 122M in · 96% cached`), **top-3 spenders by model**
+  (`group_by=model`: `deepseek-v4.1-flash:1017 $0.94 · 805 req · 64%`,
+  `beam $0.47 · 474 req · 32%`, …), and
   `wire local openai-responses · hosted ollama-chat`.
 - Installed copy `diff`s clean against HEAD; reinstall verified twice.
 - `tsc --noEmit` is not usable here: no `node_modules/` in the repo (deps come
@@ -111,11 +115,13 @@ None.
 - **No real ollama server on this device.** Local rows come from the model
   mirror and every local-path E2E used a stub. With a server up: confirm local
   rows refresh past the mirror and route to `<OLLAMA_BASE_URL>/v1`.
-- Hosted rows cannot move to `/v1/responses` from a plugin — omp pins
-  `ollama-chat` in `ollamaCloudModelManagerOptions2`. An upstream omp change is
-  the only path; `docs/wire-choice.md` holds the evidence that it would be
-  better (native `/api/chat` 400s on part arrays and reports no cached tokens
-  in raw `curl`).
+- `ollama-chat` turns out to be the RIGHT wire (it reports
+  `prompt_eval_cached_count`; `/v1/*` reports `cached_tokens` only once warm),
+  so the host's pin is not a limitation. Left as is.
+- Cost driver is reasoning output, not cache: `glm-5.3` was 58% of 7-day spend
+  at $0.057/request. `"think": false` on `/api/chat` collapses output 10-16x on
+  every reasoning model tested, but omp never sends `think`, and forcing it
+  would change behaviour the user did not ask for. Open decision, not a bug.
 - The plugin is installed as a **copy** from GitHub: after any code change,
   `rm -rf ~/.omp/plugins/node_modules/ollama-cache-pi && omp plugin install
   github:dumbzombies/ollama-cache-pi`, then `diff` the installed
